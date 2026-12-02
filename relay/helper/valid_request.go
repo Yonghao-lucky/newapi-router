@@ -144,6 +144,11 @@ func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest
 	if request.Input == nil {
 		return nil, errors.New("input is required")
 	}
+	if isKimiModel(request.Model) {
+		if err := validateKimiToolChoice(request.Model, kimiResponsesThinkingDisabled(request.Reasoning), request.ToolChoice); err != nil {
+			return nil, err
+		}
+	}
 	if ExceedsMaxTokensLimit(request.MaxOutputTokens) {
 		return nil, errors.New("max_output_tokens is invalid")
 	}
@@ -304,6 +309,19 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 	if textRequest.Model == "" {
 		return nil, errors.New("field model is required")
 	}
+	if isKimiModel(textRequest.Model) {
+		var choice struct {
+			ToolChoice json.RawMessage `json:"tool_choice"`
+			Thinking   json.RawMessage `json:"thinking"`
+		}
+		if err := common.UnmarshalBodyReusable(c, &choice); err != nil {
+			return nil, err
+		}
+		thinkingDisabled := kimiThinkingExplicitlyDisabled(choice.Thinking)
+		if err := validateKimiMessagesToolChoice(textRequest.Model, thinkingDisabled, choice.ToolChoice); err != nil {
+			return nil, err
+		}
+	}
 	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxTokensToSample) {
 		return nil, errors.New("max_tokens is invalid")
 	}
@@ -346,6 +364,11 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 	err := common.UnmarshalBodyReusable(c, textRequest)
 	if err != nil {
 		return nil, err
+	}
+	if relayMode == relayconstant.RelayModeChatCompletions {
+		if err := validateKimiChatFieldsFromBody(c, textRequest.Model); err != nil {
+			return nil, err
+		}
 	}
 
 	if relayMode == relayconstant.RelayModeModerations && textRequest.Model == "" {

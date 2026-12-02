@@ -1,6 +1,8 @@
 package openai
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -27,6 +29,9 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
+	}
+	if len(bytes.TrimSpace(responseBody)) == 0 {
+		return nil, types.NewOpenAIError(errors.New("upstream returned an empty response body"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
 	}
 	err = common.Unmarshal(responseBody, &responsesResponse)
 	if err != nil {
