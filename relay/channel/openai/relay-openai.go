@@ -1,7 +1,9 @@
 package openai
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -160,6 +162,12 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	})
 
+	// 上游返回 HTTP 200 却没有任何 SSE data 帧（例如上游内部 400 但仍回 200 空流），
+	// 属于上游故障：返回 502 且不计费，避免客户为零输出付费。
+	if info.ReceivedResponseCount == 0 && lastStreamData == "" && c.Request.Context().Err() == nil {
+		return nil, types.NewOpenAIError(errors.New("upstream returned an empty stream without any data frame"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+	}
+
 	// 处理最后的响应
 	if budget := common.RouterBudgetFor(c); budget != nil && info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() {
 		_ = budget.CompleteStream()
@@ -304,6 +312,10 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
 	logger.LogDebug(c, "upstream response body: %s", responseBody)
+	// HTTP 200 加空 body 是上游故障，不能当成功计费。
+	if len(bytes.TrimSpace(responseBody)) == 0 {
+		return nil, types.NewOpenAIError(errors.New("upstream returned an empty response body"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+	}
 	// Unmarshal to simpleResponse
 	if info.ChannelType == constant.ChannelTypeOpenRouter && info.ChannelOtherSettings.IsOpenRouterEnterprise() {
 		// 尝试解析为 openrouter enterprise
