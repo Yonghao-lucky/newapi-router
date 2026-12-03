@@ -1,8 +1,6 @@
 package claude
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -407,9 +405,6 @@ func ClaudeHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayI
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
-	}
-	if len(bytes.TrimSpace(responseBody)) == 0 {
-		return nil, types.NewErrorWithStatusCode(errors.New("upstream returned an empty response body"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
 	}
 	logger.LogDebug(c, "responseBody: %s", responseBody)
 	handleErr := HandleClaudeResponseData(c, info, claudeInfo, resp, responseBody)
