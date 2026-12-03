@@ -354,7 +354,7 @@ func TestK3ReasoningCompatibilityDispatch(t *testing.T) {
 				{"empty", `,"reasoning_effort":""`, "high", 502},
 				{"null", `,"reasoning_effort":null`, "high", 502},
 				{"omitted", ``, "", 502},
-				{"tool choice invalid", `,"tool_choice":"bogus"`, "", 502},
+				{"tool choice invalid", `,"tool_choice":"bogus"`, "", 400},
 				{"tool choice required", `,"tool_choice":"required"`, "", 400},
 				{"other K3 validation", `,"reasoning_effort":"medium","temperature":0`, "", 400},
 				{"type validation", `,"reasoning_effort":12`, "", 400},
@@ -381,7 +381,7 @@ func TestK3ReasoningCompatibilityDispatch(t *testing.T) {
 						ChatCompatibilityModels: []string{"kimi-k3"}, PassThroughBodyEnabled: passthrough,
 					})
 					request, err := helper.GetAndValidateTextRequest(c, relayconstant.RelayModeChatCompletions)
-					if tc.name == "type validation" {
+					if tc.name == "type validation" || tc.name == "tool choice invalid" {
 						require.Error(t, err)
 						assert.Empty(t, captured)
 						return
