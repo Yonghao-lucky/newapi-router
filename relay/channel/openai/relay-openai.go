@@ -162,12 +162,6 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	})
 
-	// 上游返回 200 但没有任何 SSE data 帧（例如 body 是被 scanner 丢弃的非 SSE 错误体）时，
-	// 属于上游故障：返回 502 且不计费，避免客户为空输出付费。
-	if info.ReceivedResponseCount == 0 && lastStreamData == "" && c.Request.Context().Err() == nil {
-		return nil, types.NewOpenAIError(errors.New("upstream stream ended without any data frame"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
-	}
-
 	// 处理最后的响应
 	if budget := common.RouterBudgetFor(c); budget != nil && info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() {
 		_ = budget.CompleteStream()
