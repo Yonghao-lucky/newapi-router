@@ -34,6 +34,10 @@ type ChannelSettings struct {
 	K3AllowReasoningEffortNone      bool     `json:"k3_allow_reasoning_effort_none,omitempty"`
 	GatewayVisibleContentStop       bool     `json:"gateway_visible_content_stop,omitempty"`
 	ChatCompatibilityModels         []string `json:"chat_compatibility_models,omitempty"`
+	// MediaURLObjectCompatibility rewrites Chat Completions content parts whose
+	// image_url or video_url is a bare string into the object form, for upstreams
+	// that reject the documented string shorthand. Channel-wide, not model-scoped.
+	MediaURLObjectCompatibility bool `json:"media_url_object_compatibility,omitempty"`
 	// HTTPProtocol controls outbound HTTP version negotiation for this channel.
 	// Accepted values: "", "auto" (default), "http1".
 	HTTPProtocol string `json:"http_protocol,omitempty"`

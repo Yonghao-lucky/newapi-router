@@ -1097,3 +1097,83 @@ func BenchmarkRequestDeepCopy(b *testing.B) {
 		}
 	}
 }
+
+func TestChatCompatibilityMediaURLObjectForm(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings dto.ChannelSettings
+		messages string
+		want     string
+	}{
+		{
+			name:     "string image_url becomes object",
+			settings: dto.ChannelSettings{MediaURLObjectCompatibility: true, ChatCompatibilityModels: []string{"target"}},
+			messages: `[{"role":"user","content":[{"type":"image_url","image_url":"data:image/png;base64,AAAA"},{"type":"text","text":"describe"}]}]`,
+			want:     `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"describe"}]}]`,
+		},
+		{
+			name:     "object image_url keeps its fields",
+			settings: dto.ChannelSettings{MediaURLObjectCompatibility: true, ChatCompatibilityModels: []string{"target"}},
+			messages: `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png","detail":"high"}}]}]`,
+			want:     `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png","detail":"high"}}]}]`,
+		},
+		{
+			name:     "string video_url becomes object",
+			settings: dto.ChannelSettings{MediaURLObjectCompatibility: true, ChatCompatibilityModels: []string{"target"}},
+			messages: `[{"role":"user","content":[{"type":"video_url","video_url":"https://example.com/a.mp4"}]}]`,
+			want:     `[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}]}]`,
+		},
+		{
+			name:     "switch off keeps the string form",
+			settings: dto.ChannelSettings{ChatCompatibilityModels: []string{"target"}},
+			messages: `[{"role":"user","content":[{"type":"image_url","image_url":"data:image/png;base64,AAAA"}]}]`,
+			want:     `[{"role":"user","content":[{"type":"image_url","image_url":"data:image/png;base64,AAAA"}]}]`,
+		},
+		{
+			name:     "channel-wide switch ignores the model list",
+			settings: dto.ChannelSettings{MediaURLObjectCompatibility: true},
+			messages: `[{"role":"user","content":[{"type":"image_url","image_url":"data:image/png;base64,AAAA"}]}]`,
+			want:     `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]`,
+		},
+		{
+			name:     "text and string content stay untouched",
+			settings: dto.ChannelSettings{MediaURLObjectCompatibility: true, ChatCompatibilityModels: []string{"target"}},
+			messages: `[{"role":"system","content":"rules"},{"role":"user","content":[{"type":"text","text":"hi"}]}]`,
+			want:     `[{"role":"system","content":"rules"},{"role":"user","content":[{"type":"text","text":"hi"}]}]`,
+		},
+		{
+			name:     "every message is normalized",
+			settings: dto.ChannelSettings{MediaURLObjectCompatibility: true, ChatCompatibilityModels: []string{"target"}},
+			messages: `[{"role":"user","content":[{"type":"image_url","image_url":"a"}]},{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"b"}}]},{"role":"user","content":[{"type":"image_url","image_url":"c"}]}]`,
+			want:     `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"a"}}]},{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"b"}}]},{"role":"user","content":[{"type":"image_url","image_url":{"url":"c"}}]}]`,
+		},
+		{
+			name:     "null content is left alone",
+			settings: dto.ChannelSettings{MediaURLObjectCompatibility: true, ChatCompatibilityModels: []string{"target"}},
+			messages: `[{"role":"user","content":null}]`,
+			want:     `[{"role":"user","content":null}]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"target","messages":` + tc.messages + `}`)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+			info := &relaycommon.RelayInfo{
+				RelayMode: relayconstant.RelayModeChatCompletions, RelayFormat: types.RelayFormatOpenAI,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelSetting: tc.settings},
+			}
+			result, apiErr := applyChatCompatibility(c, info, body, false)
+			require.Nil(t, apiErr)
+			assert.JSONEq(t, `{"model":"target","messages":`+tc.want+`}`, string(result))
+
+			// The replayable client body must keep the original shape so another
+			// channel attempt never inherits this channel's rewrite.
+			storage, err := common.GetBodyStorage(c)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = storage.Close() })
+			stored, err := storage.Bytes()
+			require.NoError(t, err)
+			assert.JSONEq(t, string(body), string(stored))
+		})
+	}
+}

@@ -272,6 +272,7 @@ export const channelFormSchema = z
     k3_tool_choice_compatibility: z.boolean().optional(),
     gateway_visible_content_stop: z.boolean().optional(),
     chat_compatibility_models: z.string().optional(),
+    media_url_object_compatibility: z.boolean().optional(),
     proxy: z
       .string()
       .optional()
@@ -484,6 +485,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   k3_tool_choice_compatibility: false,
   gateway_visible_content_stop: false,
   chat_compatibility_models: '',
+  media_url_object_compatibility: false,
   proxy: '',
   http_protocol: HTTP_PROTOCOL_AUTO,
   http2_connection_shards: 1,
@@ -546,6 +548,7 @@ export function transformChannelToFormDefaults(
     k3_tool_choice_compatibility: false,
     gateway_visible_content_stop: false,
     chat_compatibility_models: '',
+    media_url_object_compatibility: false,
     proxy: '',
     http_protocol: HTTP_PROTOCOL_AUTO as 'auto' | 'http1',
     http2_connection_shards: 1,
@@ -590,6 +593,8 @@ export function transformChannelToFormDefaults(
               .filter((model: unknown) => typeof model === 'string')
               .join(', ')
           : '',
+        media_url_object_compatibility:
+          parsed.media_url_object_compatibility === true,
         proxy: parsed.proxy || '',
         http_protocol: protocol,
         http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
@@ -778,6 +783,8 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
           .filter(Boolean)
       ),
     ],
+    media_url_object_compatibility:
+      formData.media_url_object_compatibility === true,
     proxy: formData.proxy?.trim() || '',
     pass_through_body_enabled: formData.pass_through_body_enabled || false,
     responses_websocket_enabled:

@@ -89,6 +89,7 @@ export interface ChannelSettings {
   k3_tool_choice_compatibility?: boolean
   gateway_visible_content_stop?: boolean
   chat_compatibility_models?: string[]
+  media_url_object_compatibility?: boolean
   proxy?: string
   pass_through_body_enabled?: boolean
   responses_websocket_enabled?: boolean

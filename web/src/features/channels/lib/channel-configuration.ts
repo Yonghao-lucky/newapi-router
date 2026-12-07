@@ -63,6 +63,7 @@ const CONFIGURATION_BLOCKS = {
       'k3_tool_choice_compatibility',
       'gateway_visible_content_stop',
       'chat_compatibility_models',
+      'media_url_object_compatibility',
       'pass_through_body_enabled',
       'responses_websocket_enabled',
       'ollama_openai_chat',
@@ -162,6 +163,7 @@ export function getChannelConfigurationState(
       values.k3_tool_choice_compatibility ||
       values.gateway_visible_content_stop ||
       values.chat_compatibility_models?.trim() ||
+      values.media_url_object_compatibility ||
       values.pass_through_body_enabled ||
       ((values.type === 1 || values.type === 57) &&
         values.responses_websocket_enabled) ||

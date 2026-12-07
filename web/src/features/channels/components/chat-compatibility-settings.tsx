@@ -155,6 +155,32 @@ export function ChatCompatibilitySettings(props: { disabled?: boolean }) {
         />
         <FormField
           control={form.control}
+          name='media_url_object_compatibility'
+          render={({ field }) => (
+            <FormItem
+              data-disabled={props.disabled}
+              className='flex items-center justify-between gap-4'
+            >
+              <div>
+                <FormLabel>{t('Media URL object compatibility')}</FormLabel>
+                <FormDescription>
+                  {t(
+                    'Rewrite image_url and video_url content parts sent as strings into the object form. Applies to the whole channel and is not limited by the model list.'
+                  )}
+                </FormDescription>
+              </div>
+              <FormControl>
+                <Switch
+                  disabled={props.disabled}
+                  checked={field.value === true}
+                  onCheckedChange={field.onChange}
+                />
+              </FormControl>
+            </FormItem>
+          )}
+        />
+        <FormField
+          control={form.control}
           name='strict_chat_tool_messages'
           render={({ field }) => (
             <FormItem

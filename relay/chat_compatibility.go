@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
@@ -19,9 +20,10 @@ import (
 
 func chatCompatibilityConfigured(info *relaycommon.RelayInfo) bool {
 	settings := info.ChannelSetting
+	scoped := len(settings.ChatCompatibilityModels) > 0 || settings.MediaURLObjectCompatibility
 	return info.RelayMode == relayconstant.RelayModeChatCompletions &&
-		info.RelayFormat == types.RelayFormatOpenAI && len(settings.ChatCompatibilityModels) > 0 &&
-		(settings.StrictChatToolMessages || settings.K3ParameterValidation || settings.K3ReasoningCompatibility || settings.K3ToolChoiceCompatibility || settings.GatewayVisibleContentStop || settings.K3TemperatureCompatibility || settings.K3TopPCompatibility || settings.K3PresencePenaltyCompatibility || settings.K3FrequencyPenaltyCompatibility || settings.K3AllowThinkingDisabled || settings.K3AllowReasoningEffortNone)
+		info.RelayFormat == types.RelayFormatOpenAI && scoped &&
+		(settings.StrictChatToolMessages || settings.K3ParameterValidation || settings.K3ReasoningCompatibility || settings.K3ToolChoiceCompatibility || settings.GatewayVisibleContentStop || settings.K3TemperatureCompatibility || settings.K3TopPCompatibility || settings.K3PresencePenaltyCompatibility || settings.K3FrequencyPenaltyCompatibility || settings.K3AllowThinkingDisabled || settings.K3AllowReasoningEffortNone || settings.MediaURLObjectCompatibility)
 }
 
 func chatCompatibilityClientError(param, message string) *types.NewAPIError {
@@ -53,7 +55,8 @@ func applyChatCompatibility(c *gin.Context, info *relaycommon.RelayInfo, body []
 	if err := common.Unmarshal(outgoing["model"], &model); err != nil || model == "" {
 		return nil, chatCompatibilityConfigurationError("outgoing model must be a non-empty string")
 	}
-	if !slices.Contains(info.ChannelSetting.ChatCompatibilityModels, model) {
+	modelScoped := slices.Contains(info.ChannelSetting.ChatCompatibilityModels, model)
+	if !modelScoped && !info.ChannelSetting.MediaURLObjectCompatibility {
 		return body, nil
 	}
 
@@ -68,6 +71,25 @@ func applyChatCompatibility(c *gin.Context, info *relaycommon.RelayInfo, body []
 	var original map[string]json.RawMessage
 	if err := common.Unmarshal(originalBytes, &original); err != nil {
 		return nil, chatCompatibilityClientError("", "request must be a JSON object")
+	}
+	// Channel-wide content-part normalization: some upstreams reject the
+	// documented string shorthand for image_url/video_url. Only the outgoing
+	// body is rewritten; the replayable client body keeps its original form.
+	if info.ChannelSetting.MediaURLObjectCompatibility {
+		changed, err := normalizeChatMediaURLParts(outgoing)
+		if err != nil {
+			return nil, chatCompatibilityConfigurationError("cannot normalize media content parts: " + err.Error())
+		}
+		if changed {
+			body, err = common.Marshal(outgoing)
+			if err != nil {
+				return nil, chatCompatibilityConfigurationError("cannot encode media content parts")
+			}
+			info.ParamOverrideAudit = append(info.ParamOverrideAudit, "media URL object compatibility applied")
+		}
+	}
+	if !modelScoped {
+		return body, nil
 	}
 	allowNone := info.ChannelSetting.K3AllowReasoningEffortNone
 	if allowNone && bytes.Equal(bytes.TrimSpace(original["reasoning_effort"]), []byte(`"none"`)) {
@@ -304,6 +326,83 @@ func normalizeK3ReasoningEffort(fields map[string]json.RawMessage, allowNone boo
 		return false, nil
 	}
 	fields["reasoning_effort"] = json.RawMessage(`"high"`)
+	return true, nil
+}
+
+// normalizeChatMediaURLParts rewrites Chat Completions image_url/video_url
+// content parts sent as a bare string into the object form {"url": ...}.
+// Some providers document the string shorthand but reject it upstream. Only
+// the value shape changes; content that is not an array of parts, and parts
+// whose value is already an object, are left untouched.
+func normalizeChatMediaURLParts(fields map[string]json.RawMessage) (bool, error) {
+	if common.GetJsonType(fields["messages"]) != "array" {
+		return false, nil
+	}
+	var messages []json.RawMessage
+	if err := common.Unmarshal(fields["messages"], &messages); err != nil {
+		return false, fmt.Errorf("messages must be an array")
+	}
+	changed := false
+	for i, rawMessage := range messages {
+		var message map[string]json.RawMessage
+		if common.Unmarshal(rawMessage, &message) != nil || common.GetJsonType(message["content"]) != "array" {
+			continue
+		}
+		var parts []json.RawMessage
+		if common.Unmarshal(message["content"], &parts) != nil {
+			continue
+		}
+		partsChanged := false
+		for j, rawPart := range parts {
+			var part map[string]json.RawMessage
+			if common.Unmarshal(rawPart, &part) != nil {
+				continue
+			}
+			var partType string
+			if common.Unmarshal(part["type"], &partType) != nil {
+				continue
+			}
+			if partType != dto.ContentTypeImageURL && partType != dto.ContentTypeVideoUrl {
+				continue
+			}
+			if common.GetJsonType(part[partType]) != "string" {
+				continue
+			}
+			wrapped, err := common.Marshal(map[string]json.RawMessage{"url": part[partType]})
+			if err != nil {
+				return false, err
+			}
+			part[partType] = wrapped
+			updated, err := common.Marshal(part)
+			if err != nil {
+				return false, err
+			}
+			parts[j] = updated
+			partsChanged = true
+		}
+		if !partsChanged {
+			continue
+		}
+		updatedContent, err := common.Marshal(parts)
+		if err != nil {
+			return false, err
+		}
+		message["content"] = updatedContent
+		updatedMessage, err := common.Marshal(message)
+		if err != nil {
+			return false, err
+		}
+		messages[i] = updatedMessage
+		changed = true
+	}
+	if !changed {
+		return false, nil
+	}
+	normalized, err := common.Marshal(messages)
+	if err != nil {
+		return false, err
+	}
+	fields["messages"] = normalized
 	return true, nil
 }
 

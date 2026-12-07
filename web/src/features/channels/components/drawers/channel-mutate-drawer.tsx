@@ -280,6 +280,7 @@ const SENSITIVE_FORM_FIELDS = [
   'k3_tool_choice_compatibility',
   'gateway_visible_content_stop',
   'chat_compatibility_models',
+  'media_url_object_compatibility',
   'proxy',
   'http_protocol',
   'http2_connection_shards',
