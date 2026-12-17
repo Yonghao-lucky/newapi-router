@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service/ai_router"
 
 	"github.com/gin-gonic/gin"
@@ -130,7 +130,10 @@ func (p *Processor) tempStorageBytes() int64 {
 type ProcessInput struct {
 	// UserID is the requesting user for admission fairness.
 	UserID int
-	// Model is the target model, used for admission metadata.
+	// Format defaults to Chat Completions for existing direct callers.
+	Format types.RelayFormat
+	// Model is supplied by Chat inspection or the Gemini URL. Responses
+	// and Claude read it alongside their content in the streaming scan.
 	Model string
 
 	// Ctx is the gin context whose body storage carries the request. When nil,
@@ -276,8 +279,9 @@ func (p *Processor) Process(ctx context.Context, input ProcessInput) (out *Proce
 		return bypassResult(BypassReasonDisabled), nil
 	}
 
-	// Gate 2: the model. Same contract: no body read, no queue, no media.
-	if !cfg.IsTargetModel(input.Model) {
+	// Bypass before reading the body when the model is already known.
+	modelInBody := input.Format == types.RelayFormatOpenAIResponses || input.Format == types.RelayFormatClaude
+	if !modelInBody && !cfg.IsTargetModel(input.Model) {
 		return bypassResult(BypassReasonModelNotTarget), nil
 	}
 
@@ -299,31 +303,54 @@ func (p *Processor) Process(ctx context.Context, input ProcessInput) (out *Proce
 	if storage.Size() == 0 {
 		return nil, newError(CodeInvalidRequest, "request body is empty")
 	}
-	inspection := input.Inspection
-	if inspection == nil {
-		reader, err := storage.NewReader()
-		if err != nil {
-			return nil, wrapError(CodeInvalidRequest, "failed to inspect request", err)
+	var layout *RequestLayout
+	var videoCount, existingImages int
+	modality := ai_router.ModalityText
+	if input.Format == "" || input.Format == types.RelayFormatOpenAI {
+		inspection := input.Inspection
+		if inspection == nil {
+			reader, err := storage.NewReader()
+			if err != nil {
+				return nil, wrapError(CodeInvalidRequest, "failed to inspect request", err)
+			}
+			observed, scanErr := ai_router.InspectChatRequest(reader)
+			_ = reader.Close()
+			if scanErr != nil {
+				return nil, wrapError(CodeInvalidRequest, "invalid chat request", scanErr)
+			}
+			inspection = &observed
 		}
-		observed, scanErr := ai_router.InspectChatRequest(reader)
-		_ = reader.Close()
-		if scanErr != nil {
-			return nil, wrapError(CodeInvalidRequest, "invalid chat request", scanErr)
+		videoCount, existingImages = inspection.VideoCount, inspection.ExistingImages
+		modality = inspection.Demand.Modality
+	} else {
+		var modelName string
+		layout, modelName, err = scanNativeRequest(storage, input.Format, cfg)
+		if err != nil || (modelInBody && modelName == "") {
+			return nil, newError(CodeInvalidRequest, "invalid video request")
 		}
-		inspection = &observed
+		if modelInBody {
+			input.Model = modelName
+			if !cfg.IsTargetModel(input.Model) {
+				return bypassResult(BypassReasonModelNotTarget), nil
+			}
+		}
+		videoCount, existingImages = len(layout.Videos), layout.ExistingImages
+		if existingImages > 0 {
+			modality = ai_router.ModalityImage
+		}
 	}
-	if inspection.VideoCount == 0 {
+	if videoCount == 0 {
 		// A text or image-only request is not an error — it is exactly the
 		// traffic video preprocessing must leave alone. The caller routes it
 		// as usual; the BodyStorage keeps replaying the original body.
-		return &ProcessResult{Bypassed: true, BypassReason: BypassReasonNoVideo, OriginalModality: string(inspection.Demand.Modality), EffectiveModality: string(inspection.Demand.Modality)}, nil
+		return &ProcessResult{Bypassed: true, BypassReason: BypassReasonNoVideo, OriginalModality: string(modality), EffectiveModality: string(modality)}, nil
 	}
 
 	result := &ProcessResult{
 		OriginalModality:  "video",
 		EffectiveModality: "image",
-		VideoCount:        inspection.VideoCount,
-		ExistingImages:    inspection.ExistingImages,
+		VideoCount:        videoCount,
+		ExistingImages:    existingImages,
 		SamplerVersion:    processorVersion,
 		OriginalBodyBytes: storage.Size(),
 	}
@@ -386,7 +413,6 @@ func (p *Processor) Process(ctx context.Context, input ProcessInput) (out *Proce
 	// failures, enforces the snapshotted job timeout and contains panics.
 	var rewriteResult *RewriteResult
 	var body []byte
-	var layout *RequestLayout
 	var releaseStorage func()
 	defer func() {
 		if releaseStorage != nil {
@@ -400,16 +426,20 @@ func (p *Processor) Process(ctx context.Context, input ProcessInput) (out *Proce
 			if err != nil {
 				return wrapError(CodeInvalidRequest, "failed to read admitted request", err)
 			}
-			layout, err = ScanChatRequest(body)
-			if err != nil {
-				return err
+			if layout == nil {
+				layout, err = ScanChatRequest(body)
+				if err != nil {
+					return err
+				}
+			}
+			if len(body) != layout.bodyBytes || len(layout.Videos) != videoCount || layout.ExistingImages != existingImages {
+				return newError(CodeInvalidRequest, "request media does not match admission scan")
 			}
 			// A remote URL's body size says nothing about its media size. Reserve
 			// the full per-video download allowance before any network activity.
 			var mediaReservation int64
 			for _, part := range layout.Videos {
-				url := extractVideoURL(body, part)
-				if strings.HasPrefix(url, "data:") {
+				if part.inlineMIME != "" || part.dataURL {
 					mediaReservation += min(part.URLBytes, cfg.Media.MaxDecodedVideoBytes)
 				} else {
 					mediaReservation += cfg.Media.MaxDecodedVideoBytes
@@ -494,13 +524,14 @@ func (p *Processor) processVideos(stageCtx context.Context, cfg EngineConfig, la
 	probed := make([]probedVideo, 0, len(layout.Videos))
 	var probeErr error
 	for _, part := range layout.Videos {
-		url := extractVideoURL(body, part)
-		if url == "" {
+		payload := extractVideoPayload(body, part)
+		if payload == "" {
 			probeErr = newError(CodeInvalidDataURL,
-				"video "+fmt.Sprint(part.Index)+" has no readable url")
+				"video "+fmt.Sprint(part.Index)+" has no readable payload")
 			break
 		}
-		vr, err := processVideoStage(stageCtx, ProcessVideoInput{Video: VideoInput{URL: url, Index: part.Index}}, Options{
+		video := VideoInput{URL: payload, Index: part.Index, inlineMIME: part.inlineMIME}
+		vr, err := processVideoStage(stageCtx, ProcessVideoInput{Video: video}, Options{
 			Limits: cfg.Media, AllowedMIMETypes: cfg.AllowedMIMETypes, RemoteURL: cfg.RemoteURL,
 			acquireDownload: func(ctx context.Context) (func(), error) { return p.acquireDownload(ctx, cfg.RemoteURL.MaxDownloads) },
 		}, false)
@@ -697,10 +728,16 @@ func requestIDOf(c *gin.Context) string {
 	return c.GetString(common.RequestIdKey)
 }
 
-// extractVideoURL reads the video_url.url value of one located part from the
-// request body. The part offsets belong to exactly this body.
-func extractVideoURL(body []byte, part VideoPart) string {
+// extractVideoPayload materializes one admitted video at a time.
+func extractVideoPayload(body []byte, part VideoPart) string {
 	raw := body[part.offset : part.offset+part.length]
+	if part.payloadPath != "" {
+		value := gjson.GetBytes(raw, part.payloadPath)
+		if value.Type != gjson.String || value.Str == "" {
+			return ""
+		}
+		return value.Str
+	}
 	if value := gjson.GetBytes(raw, "video_url.url"); value.Type == gjson.String {
 		return value.String()
 	}

@@ -13,10 +13,29 @@ import (
 // Scalar decoding remains in the host codec; errors never include payload data.
 type JSONTokenDecoder struct {
 	reader   *bufio.Reader
+	input    jsonStreamInput
 	stack    []jsonStreamState
 	rootRead bool
 	err      error
 }
+
+type jsonStreamInput struct {
+	io.Reader
+	read int64
+}
+
+func (in *jsonStreamInput) Read(p []byte) (int, error) {
+	n, err := in.Reader.Read(p)
+	in.read += int64(n)
+	return n, err
+}
+
+// InputOffset is the byte position immediately following the last consumed
+// token, excluding read-ahead. Call it before More consumes whitespace.
+func (d *JSONTokenDecoder) InputOffset() int64 {
+	return d.input.read - int64(d.reader.Buffered())
+}
+
 type jsonStreamState uint8
 
 const (
@@ -30,7 +49,9 @@ const (
 )
 
 func NewJSONTokenDecoder(reader io.Reader) *JSONTokenDecoder {
-	return &JSONTokenDecoder{reader: bufio.NewReaderSize(reader, 4096)}
+	d := &JSONTokenDecoder{input: jsonStreamInput{Reader: reader}}
+	d.reader = bufio.NewReaderSize(&d.input, 4096)
+	return d
 }
 func (d *JSONTokenDecoder) peek() (byte, error) {
 	for {
@@ -54,16 +75,21 @@ func (d *JSONTokenDecoder) More() bool {
 	}
 	return b != '}' && b != ']'
 }
-func (d *JSONTokenDecoder) Token() (json.Token, error) { return d.token(true) }
+func (d *JSONTokenDecoder) Token() (json.Token, error) { return d.token(-1) }
+
+// TokenPrefix validates a complete token but captures only the start of a
+// string (up to n raw bytes, finishing any escape). Like StructuralToken,
+// it omits number payloads. Useful for identifying Data URLs before admission.
+func (d *JSONTokenDecoder) TokenPrefix(n int) (json.Token, error) { return d.token(max(0, n)) }
 
 // StructuralToken consumes one token without retaining string/number payloads.
 // Delimiters, booleans and null are preserved for structural inspection.
-func (d *JSONTokenDecoder) StructuralToken() (json.Token, error) { return d.token(false) }
+func (d *JSONTokenDecoder) StructuralToken() (json.Token, error) { return d.token(0) }
 func (d *JSONTokenDecoder) invalid() (json.Token, error) {
 	d.err = errors.New("invalid JSON structure")
 	return nil, d.err
 }
-func (d *JSONTokenDecoder) token(capture bool) (json.Token, error) {
+func (d *JSONTokenDecoder) token(stringLimit int) (json.Token, error) {
 	if d.err != nil {
 		return nil, d.err
 	}
@@ -125,7 +151,7 @@ func (d *JSONTokenDecoder) token(capture bool) (json.Token, error) {
 			if b != '"' {
 				return d.invalid()
 			}
-			value, err := d.stringToken(capture)
+			value, err := d.stringToken(stringLimit)
 			d.stack[index] = jsonObjectValue
 			return value, err
 		case jsonArrayFirst:
@@ -154,7 +180,7 @@ func (d *JSONTokenDecoder) token(capture bool) (json.Token, error) {
 		d.stack = append(d.stack, state)
 		return json.Delim(b), nil
 	case '"':
-		return d.stringToken(capture)
+		return d.stringToken(stringLimit)
 	case 't', 'f', 'n':
 		literal := "true"
 		var value any = true
@@ -177,13 +203,13 @@ func (d *JSONTokenDecoder) token(capture bool) (json.Token, error) {
 		}
 		return value, nil
 	default:
-		return d.numberToken(capture)
+		return d.numberToken(stringLimit < 0)
 	}
 }
-func (d *JSONTokenDecoder) stringToken(capture bool) (string, error) {
+func (d *JSONTokenDecoder) stringToken(limit int) (string, error) {
 	_, _ = d.reader.ReadByte()
 	var raw []byte
-	if capture {
+	if limit != 0 {
 		raw = append(raw, '"')
 	}
 	for {
@@ -191,11 +217,12 @@ func (d *JSONTokenDecoder) stringToken(capture bool) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if capture {
-			raw = append(raw, b)
-		}
 		if b == '"' {
 			break
+		}
+		capture := limit < 0 || (limit > 0 && len(raw) <= limit)
+		if capture {
+			raw = append(raw, b)
 		}
 		if b < 0x20 {
 			_, err := d.invalid()
@@ -232,9 +259,10 @@ func (d *JSONTokenDecoder) stringToken(capture bool) (string, error) {
 			return "", err
 		}
 	}
-	if !capture {
+	if limit == 0 {
 		return "", nil
 	}
+	raw = append(raw, '"')
 	var value string
 	if err := Unmarshal(raw, &value); err != nil {
 		return "", errors.New("invalid JSON string")
@@ -328,7 +356,7 @@ func (d *JSONTokenDecoder) numberToken(capture bool) (json.Token, error) {
 	return json.Number(raw), nil
 }
 func (d *JSONTokenDecoder) Skip() error {
-	token, err := d.token(false)
+	token, err := d.StructuralToken()
 	if err != nil {
 		return err
 	}
@@ -342,7 +370,7 @@ func (d *JSONTokenDecoder) Skip() error {
 	}
 	depth := 1
 	for depth > 0 {
-		token, err = d.token(false)
+		token, err = d.StructuralToken()
 		if err != nil {
 			return err
 		}

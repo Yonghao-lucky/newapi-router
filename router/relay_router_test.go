@@ -26,9 +26,11 @@ import (
 	"github.com/QuantumNous/new-api/setting/ai_router_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/video_preprocess_setting"
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
@@ -141,81 +143,102 @@ func setupRelayRouterTestDB(t *testing.T) {
 	})
 }
 
+type videoRelayFixture struct {
+	processor *video_preprocess.Processor
+	user      model.User
+	token     model.Token
+	video     string
+	countFile string
+	mediaRoot string
+}
+
+func setupVideoRelay(t *testing.T, aiRouter bool) videoRelayFixture {
+	t.Helper()
+	for _, binary := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(binary); err != nil {
+			t.Skipf("required media binary unavailable: %s", binary)
+		}
+	}
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}, &model.AIRouterLog{}, &model.AIRouterAttemptLog{}))
+	previousCache, previousRetry := common.MemoryCacheEnabled, common.RetryTimes
+	previousPrice := ratio_setting.ModelPrice2JSONString()
+	previousPolicy := ai_router.GetTargetPolicySnapshot()
+	previousRouter := ai_router_setting.GetSettings()
+	previousLog := common.LogConsumeEnabled
+	previousErrorLog := constant.ErrorLogEnabled
+	constant.ErrorLogEnabled = true
+	previousStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	previousBatch, previousQuota := common.BatchUpdateEnabled, common.QuotaPerUnit
+	common.BatchUpdateEnabled, common.QuotaPerUnit = false, 500000
+	groups, err := common.Marshal(ratio_setting.GetGroupRatioCopy())
+	require.NoError(t, err)
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+	common.LogConsumeEnabled = true
+	common.MemoryCacheEnabled, common.RetryTimes = true, 1
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"kimi-k3":0.001}`))
+	require.NoError(t, ai_router_setting.Configure(map[string]string{"enabled": fmt.Sprint(aiRouter), "telemetry_enabled": "true", "max_attempts": "2"}))
+	service.InitHttpClient()
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled, common.RetryTimes, common.LogConsumeEnabled = previousCache, previousRetry, previousLog
+		common.BatchUpdateEnabled, common.QuotaPerUnit = previousBatch, previousQuota
+		constant.StreamingTimeout = previousStreamingTimeout
+		constant.ErrorLogEnabled = previousErrorLog
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(string(groups)))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrice))
+		ai_router.PublishTargetPolicySnapshot(previousPolicy)
+		require.NoError(t, ai_router_setting.Configure(map[string]string{"enabled": fmt.Sprint(previousRouter.Enabled), "telemetry_enabled": fmt.Sprint(previousRouter.TelemetryEnabled), "max_attempts": fmt.Sprint(previousRouter.MaxAttempts)}))
+	})
+	p := video_preprocess.GetProcessor()
+	require.NotNil(t, p)
+	originalConfig := video_preprocess.BuildEngineConfig(video_preprocess_setting.GetSnapshot(), video_preprocess_setting.GetDeploymentConfig())
+	t.Cleanup(func() { require.NoError(t, p.SetConfig(originalConfig)) })
+	root := t.TempDir()
+	settings := video_preprocess_setting.DefaultSettings()
+	settings.Enabled = true
+	settings.MinFramesPerVideo, settings.DefaultMaxFrames, settings.HighDetailMaxFrames = 2, 2, 2
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	require.NoError(t, err)
+	countFile := filepath.Join(root, "invocations")
+	t.Setenv("VIDEO_TEST_FFMPEG", ffmpeg)
+	t.Setenv("VIDEO_TEST_INVOCATIONS", countFile)
+	wrapper := filepath.Join(root, "ffmpeg")
+	require.NoError(t, os.WriteFile(wrapper, []byte("#!/bin/sh\nprintf 'pass\\n' >> \"$VIDEO_TEST_INVOCATIONS\"\nexec \"$VIDEO_TEST_FFMPEG\" \"$@\"\n"), 0700))
+	cfg := video_preprocess.BuildEngineConfig(video_preprocess_setting.Snapshot{Settings: settings}, video_preprocess_setting.DeploymentConfig{FFmpegPath: wrapper, FFprobePath: "ffprobe", TempDir: filepath.Join(root, "media")})
+	require.NoError(t, p.SetConfig(cfg))
+	videoPath := filepath.Join(root, "fixture.mp4")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=8:d=2", "-threads", "1", "-c:v", "libx264", videoPath).CombinedOutput()
+	require.NoError(t, err, string(out))
+	data, err := os.ReadFile(videoPath)
+	require.NoError(t, err)
+	user := model.User{Username: "video-relay", Status: common.UserStatusEnabled, Group: "default", Quota: 1000000}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "videorelaykey", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1000000}
+	require.NoError(t, model.DB.Create(&token).Error)
+	t.Cleanup(func() {
+		// Settlement records metrics asynchronously. Finish those callbacks
+		// before the fixture restores RedisEnabled and closes its database.
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+	})
+	return videoRelayFixture{processor: p, user: user, token: token, video: base64.StdEncoding.EncodeToString(data), countFile: countFile, mediaRoot: cfg.Media.TempRoot}
+}
+
 // Uses the real router, authentication, distributor, Relay retry loops and
 // OpenAI adapter against two local HTTP upstreams. No relay hooks are mocked.
 func TestVideoRelayRetryAndAIRouterFallback(t *testing.T) {
 	for _, tc := range []struct{ aiRouter, stream, fail bool }{{false, false, false}, {true, false, false}, {false, true, false}, {true, true, false}, {false, false, true}, {true, false, true}} {
 		aiRouter := tc.aiRouter
 		t.Run(fmt.Sprintf("ai_router=%t/stream=%t/fail=%t", aiRouter, tc.stream, tc.fail), func(t *testing.T) {
-			for _, binary := range []string{"ffmpeg", "ffprobe"} {
-				if _, err := exec.LookPath(binary); err != nil {
-					t.Skipf("required media binary unavailable: %s", binary)
-				}
-			}
-			setupRelayRouterTestDB(t)
-			require.NoError(t, i18n.Init())
-			require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}, &model.AIRouterLog{}, &model.AIRouterAttemptLog{}))
-			previousCache, previousRetry := common.MemoryCacheEnabled, common.RetryTimes
-			previousPrice := ratio_setting.ModelPrice2JSONString()
-			previousPolicy := ai_router.GetTargetPolicySnapshot()
-			previousRouter := ai_router_setting.GetSettings()
-			previousLog := common.LogConsumeEnabled
-			previousErrorLog := constant.ErrorLogEnabled
-			constant.ErrorLogEnabled = true
-			previousStreamingTimeout := constant.StreamingTimeout
-			constant.StreamingTimeout = 30
-			previousBatch, previousQuota := common.BatchUpdateEnabled, common.QuotaPerUnit
-			common.BatchUpdateEnabled, common.QuotaPerUnit = false, 500000
-			groups, err := common.Marshal(ratio_setting.GetGroupRatioCopy())
-			require.NoError(t, err)
-			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
-			common.LogConsumeEnabled = true
-			common.MemoryCacheEnabled, common.RetryTimes = true, 1
-			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"kimi-k3":0.001}`))
-			require.NoError(t, ai_router_setting.Configure(map[string]string{"enabled": fmt.Sprint(aiRouter), "telemetry_enabled": "true", "max_attempts": "2"}))
-			service.InitHttpClient()
-			t.Cleanup(func() {
-				common.MemoryCacheEnabled, common.RetryTimes, common.LogConsumeEnabled = previousCache, previousRetry, previousLog
-				common.BatchUpdateEnabled, common.QuotaPerUnit = previousBatch, previousQuota
-				constant.StreamingTimeout = previousStreamingTimeout
-				constant.ErrorLogEnabled = previousErrorLog
-				require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(string(groups)))
-				require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrice))
-				ai_router.PublishTargetPolicySnapshot(previousPolicy)
-				require.NoError(t, ai_router_setting.Configure(map[string]string{"enabled": fmt.Sprint(previousRouter.Enabled), "telemetry_enabled": fmt.Sprint(previousRouter.TelemetryEnabled), "max_attempts": fmt.Sprint(previousRouter.MaxAttempts)}))
-			})
-			p := video_preprocess.GetProcessor()
-			require.NotNil(t, p)
-			originalConfig := video_preprocess.BuildEngineConfig(video_preprocess_setting.GetSnapshot(), video_preprocess_setting.GetDeploymentConfig())
-			t.Cleanup(func() { require.NoError(t, p.SetConfig(originalConfig)) })
-			root := t.TempDir()
-			settings := video_preprocess_setting.DefaultSettings()
-			settings.Enabled = true
-			settings.MinFramesPerVideo, settings.DefaultMaxFrames = 2, 2
-			ffmpeg, err := exec.LookPath("ffmpeg")
-			require.NoError(t, err)
-			countFile := filepath.Join(root, "invocations")
-			t.Setenv("VIDEO_TEST_FFMPEG", ffmpeg)
-			t.Setenv("VIDEO_TEST_INVOCATIONS", countFile)
-			wrapper := filepath.Join(root, "ffmpeg")
-			require.NoError(t, os.WriteFile(wrapper, []byte("#!/bin/sh\nprintf 'pass\\n' >> \"$VIDEO_TEST_INVOCATIONS\"\nexec \"$VIDEO_TEST_FFMPEG\" \"$@\"\n"), 0700))
-			cfg := video_preprocess.BuildEngineConfig(video_preprocess_setting.Snapshot{Settings: settings}, video_preprocess_setting.DeploymentConfig{FFmpegPath: wrapper, FFprobePath: "ffprobe", TempDir: filepath.Join(root, "media")})
-			require.NoError(t, p.SetConfig(cfg))
-			videoPath := filepath.Join(root, "fixture.mp4")
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			out, err := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=8:d=2", "-threads", "1", "-c:v", "libx264", videoPath).CombinedOutput()
-			require.NoError(t, err, string(out))
-			data, err := os.ReadFile(videoPath)
-			require.NoError(t, err)
-			body := `{"model":"kimi-k3","max_tokens":10,"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,` + base64.StdEncoding.EncodeToString(data) + `"}}]}]}`
+			fixture := setupVideoRelay(t, aiRouter)
+			user, token, p := fixture.user, fixture.token, fixture.processor
+			body := `{"model":"kimi-k3","max_tokens":10,"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,` + fixture.video + `"}}]}]}`
 			if tc.stream {
 				body = strings.Replace(body, `"max_tokens":10`, `"max_tokens":10,"stream":true,"stream_options":{"include_usage":true}`, 1)
 			}
-			user := model.User{Username: "video-relay", Status: common.UserStatusEnabled, Group: "default", Quota: 1000000}
-			require.NoError(t, model.DB.Create(&user).Error)
-			token := model.Token{UserId: user.Id, Key: "videorelaykey", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1000000}
-			require.NoError(t, model.DB.Create(&token).Error)
 			var mu sync.Mutex
 			var bodies [][]byte
 			var channels []int
@@ -327,15 +350,122 @@ func TestVideoRelayRetryAndAIRouterFallback(t *testing.T) {
 			assert.Equal(t, bodies[0], bodies[1])
 			assert.NotContains(t, string(bodies[0]), "video_url")
 			assert.Contains(t, string(bodies[0]), "data:image/jpeg;base64,")
-			invocations, err := os.ReadFile(countFile)
+			invocations, err := os.ReadFile(fixture.countFile)
 			require.NoError(t, err)
 			assert.Equal(t, "pass\npass\n", string(invocations), "one analysis and one export across both relay attempts")
 			assert.Zero(t, p.Snapshot().RunningJobs)
 			assert.Zero(t, p.Snapshot().WaitingJobs)
-			entries, err := os.ReadDir(cfg.Media.TempRoot)
+			entries, err := os.ReadDir(fixture.mediaRoot)
 			require.NoError(t, err)
 			assert.Empty(t, entries)
 		})
+	}
+}
+
+func TestNativeVideoRelay(t *testing.T) {
+	const responses = `{"id":"resp_video","object":"response","status":"completed","model":"kimi-k3","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"frames received"}]}],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}}`
+	const claude = `{"id":"msg_video","type":"message","role":"assistant","model":"kimi-k3","content":[{"type":"text","text":"frames received"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":3}}`
+	const gemini = `{"candidates":[{"content":{"role":"model","parts":[{"text":"frames received"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"totalTokenCount":15}}`
+	for _, tc := range []struct {
+		name, path, body, parts, response string
+		channel                           int
+	}{
+		{"Responses", "/v1/responses", `{"model":"kimi-k3","input":[{"role":"user","content":[{"type":"input_text","text":"before"},{"type":"input_video","video_url":"data:video/mp4;base64,VIDEO"},{"type":"input_text","text":"after"}]}]}`, "input.0.content", responses, constant.ChannelTypeOpenAI},
+		{"Claude", "/v1/messages", `{"model":"kimi-k3","max_tokens":32,"messages":[{"role":"user","content":[{"type":"text","text":"before"},{"type":"video","source":{"type":"base64","data":"VIDEO","media_type":"video/mp4"}},{"type":"text","text":"after"}]}]}`, "messages.0.content", claude, constant.ChannelTypeAnthropic},
+		{"Gemini", "/v1beta/models/kimi-k3:generateContent", `{"contents":[{"role":"user","parts":[{"text":"before"},{"inlineData":{"mimeType":"video/mp4","data":"VIDEO"}},{"text":"after"}]}]}`, "contents.0.parts", gemini, constant.ChannelTypeGemini},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				fixture := setupVideoRelay(t, false)
+				body := strings.Replace(tc.body, "VIDEO", fixture.video, 1)
+				endpoint, response := tc.path, tc.response
+				if stream {
+					if tc.channel != constant.ChannelTypeGemini {
+						body = `{"stream":true,` + body[1:]
+					}
+					switch tc.channel {
+					case constant.ChannelTypeOpenAI:
+						response = `data: {"type":"response.completed","response":` + response + "}\n\n"
+					case constant.ChannelTypeAnthropic:
+						response = "data: " + `{"type":"message_start","message":{"id":"msg_video","type":"message","role":"assistant","model":"kimi-k3","usage":{"input_tokens":12}}}` + "\n\n" +
+							"data: " + `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"frames received"}}` + "\n\n" +
+							"data: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}` + "\n\n" +
+							"data: " + `{"type":"message_stop"}` + "\n\n"
+					case constant.ChannelTypeGemini:
+						endpoint = "/v1beta/models/kimi-k3:streamGenerateContent?alt=sse"
+						body = strings.NewReplacer("inlineData", "inline_data", "mimeType", "mime_type").Replace(body)
+						response = "data: " + response + "\n\n"
+					}
+				}
+				received := make(chan []byte, 2)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, endpoint, r.URL.RequestURI())
+					data, err := io.ReadAll(r.Body)
+					assert.NoError(t, err)
+					received <- data
+					w.Header().Set("Content-Type", "application/json")
+					if stream {
+						w.Header().Set("Content-Type", "text/event-stream")
+					}
+					_, _ = io.WriteString(w, response)
+				}))
+				t.Cleanup(server.Close)
+				channel := model.Channel{Type: tc.channel, Status: common.ChannelStatusEnabled, Name: tc.name, Key: "test", BaseURL: &server.URL, Models: "kimi-k3", Group: "default", AutoBan: common.GetPointer(0)}
+				require.NoError(t, channel.Insert())
+				model.InitChannelCache()
+				engine := gin.New()
+				SetRelayRouter(engine)
+				SetTaskPluginProtocolRouter(engine)
+				req := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(body))
+				req.Header.Set("Authorization", "Bearer "+fixture.token.Key)
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				engine.ServeHTTP(w, req)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.Contains(t, w.Body.String(), "frames received")
+				if stream {
+					assert.Contains(t, w.Header().Get("Content-Type"), "text/event-stream")
+				}
+				require.Len(t, received, 1)
+				upstream := <-received
+				assert.NotContains(t, string(upstream), fixture.video)
+				if tc.channel != constant.ChannelTypeGemini {
+					assert.Equal(t, stream, gjson.GetBytes(upstream, "stream").Bool())
+				}
+				parts := gjson.GetBytes(upstream, tc.parts).Array()
+				require.Len(t, parts, 7)
+				assert.Equal(t, "before", parts[0].Get("text").String())
+				assert.Equal(t, "after", parts[6].Get("text").String())
+				assert.Contains(t, parts[1].Get("text").String(), "视频 1")
+				for i := range 2 {
+					label, frame := parts[2+i*2], parts[3+i*2]
+					assert.Contains(t, label.Get("text").String(), fmt.Sprintf("帧 %d/2，时间戳", i+1))
+					var encoded string
+					switch tc.channel {
+					case constant.ChannelTypeOpenAI:
+						assert.Equal(t, "input_text", label.Get("type").String())
+						assert.Equal(t, "input_image", frame.Get("type").String())
+						var ok bool
+						encoded, ok = strings.CutPrefix(frame.Get("image_url").String(), "data:image/jpeg;base64,")
+						require.True(t, ok)
+					case constant.ChannelTypeAnthropic:
+						assert.Equal(t, "text", label.Get("type").String())
+						assert.Equal(t, "image", frame.Get("type").String())
+						assert.Equal(t, "base64", frame.Get("source.type").String())
+						assert.Equal(t, "image/jpeg", frame.Get("source.media_type").String())
+						encoded = frame.Get("source.data").String()
+					case constant.ChannelTypeGemini:
+						assert.False(t, label.Get("type").Exists())
+						assert.Equal(t, "image/jpeg", frame.Get("inlineData.mimeType").String())
+						encoded = frame.Get("inlineData.data").String()
+					}
+					jpeg, err := base64.StdEncoding.DecodeString(encoded)
+					require.NoError(t, err)
+					require.Greater(t, len(jpeg), 2)
+					assert.Equal(t, []byte{0xff, 0xd8}, jpeg[:2])
+				}
+			})
+		}
 	}
 }
 
@@ -369,6 +499,10 @@ func TestVideoPreprocessRouteIsolation(t *testing.T) {
 		{"POST", "/v1/completions", 503},
 		{"POST", "/v1/messages", 503},
 		{"POST", "/v1/responses", 503},
+		{"POST", "/v1beta/models/kimi-k3:generateContent", 503},
+		{"POST", "/v1beta/models/kimi-k3:streamGenerateContent?alt=sse", 503},
+		{"POST", "/v1beta/models/kimi-k3:embedContent", 503},
+		{"POST", "/v1beta/models/kimi-k3:countTokens", 503},
 		{"POST", "/v1/responses/compact", 503},
 		{"POST", "/v1/images/generations", 503},
 		{"POST", "/v1/images/edits", 503},
@@ -398,20 +532,34 @@ func TestVideoPreprocessRouteIsolation(t *testing.T) {
 			engine.ServeHTTP(w, req)
 			assert.Equal(t, tc.status, w.Code, w.Body.String())
 			isChat := tc.path == "/v1/chat/completions"
-			assert.Equal(t, isChat, visited)
+			isResponses := tc.method == "POST" && tc.path == "/v1/responses"
+			isGemini := strings.HasPrefix(tc.path, "/v1beta/models/")
+			isGenerate := strings.Contains(tc.path, ":generateContent") || strings.Contains(tc.path, ":streamGenerateContent")
+			supported := isChat || isResponses || isGenerate || tc.path == "/v1/messages"
+			assert.Equal(t, supported, visited)
 			videoIndex := -1
 			for i, name := range handlers {
 				if strings.Contains(name, ".VideoPreprocess.") {
 					videoIndex = i
 				}
 			}
-			if isChat {
+			if supported || isGemini {
 				require.Positive(t, videoIndex)
-				assert.Contains(t, handlers[videoIndex-1], ".AIRouterResponseBudget.")
-				assert.Contains(t, handlers[videoIndex-2], ".ModelRequestRateLimit.")
-				assert.Contains(t, handlers[videoIndex-3], ".TokenAuth.")
-				assert.Contains(t, handlers[videoIndex-4], ".SystemPerformanceCheck.")
-				assert.Contains(t, handlers[videoIndex+1], ".Distribute.")
+				limitIndex := videoIndex - 1
+				if isChat {
+					assert.Contains(t, handlers[limitIndex], ".AIRouterResponseBudget.")
+					limitIndex--
+				}
+				assert.Contains(t, handlers[limitIndex], ".ModelRequestRateLimit.")
+				assert.Contains(t, handlers[limitIndex-1], ".TokenAuth.")
+				assert.Contains(t, handlers[limitIndex-2], ".SystemPerformanceCheck.")
+				if isResponses {
+					assert.Contains(t, handlers[videoIndex+1], ".PinTaskPluginEndpoint.")
+					assert.Contains(t, handlers[videoIndex+2], ".PrepareTaskPluginEndpoint.")
+					assert.Contains(t, handlers[videoIndex+3], ".Distribute.")
+				} else {
+					assert.Contains(t, handlers[videoIndex+1], ".Distribute.")
+				}
 			} else {
 				assert.Equal(t, -1, videoIndex)
 			}

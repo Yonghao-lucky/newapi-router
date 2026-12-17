@@ -1,7 +1,6 @@
-// Package video_preprocess turns a Chat Completions request that carries
-// Base64 video Data URLs into an equivalent request whose videos have been
-// replaced by text markers and JPEG `image_url` parts, ready for the ordinary
-// image routing of the AI Router.
+// Package video_preprocess replaces inline and remote videos with text
+// markers and JPEG images in Chat Completions, Responses, Claude Messages
+// and Gemini content requests, preserving the client's protocol.
 //
 // The package is organized in three layers:
 //

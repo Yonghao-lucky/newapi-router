@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -14,18 +15,27 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// VideoPreprocess is the middleware that integrates the video preprocessing
-// pipeline into the POST /v1/chat/completions route. It sits after
-// ModelRequestRateLimit and before Distribute.
-//
-// The middleware:
-//   - Extracts the model from the request body
-//   - Calls video_preprocess.Processor.Process() with the gin context
-//   - Maps all error codes to OpenAI-compatible HTTP responses
-//   - Publishes context metadata for the AI Router and billing
-//   - Distinguishes bypass (preprocessed=false) from successful processing
+// VideoPreprocess runs after rate limiting and before any protocol decoder or
+// channel selection. Only the two content actions on Gemini's wildcard match.
 func VideoPreprocess() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		input := video_preprocess.ProcessInput{Ctx: c, UserID: c.GetInt(string(constant.ContextKeyUserId))}
+		path := c.Request.URL.Path
+		switch path {
+		case "/v1/chat/completions":
+			input.Format = types.RelayFormatOpenAI
+		case "/v1/responses":
+			input.Format = types.RelayFormatOpenAIResponses
+		case "/v1/messages":
+			input.Format = types.RelayFormatClaude
+		default:
+			resource, ok := strings.CutPrefix(path, "/v1beta/models/")
+			model, action, _ := strings.Cut(resource, ":")
+			if !ok || model == "" || (action != "generateContent" && action != "streamGenerateContent") {
+				return
+			}
+			input.Format, input.Model = types.RelayFormatGemini, model
+		}
 		processor := video_preprocess.GetProcessor()
 		if processor == nil {
 			handleVideoPreprocessError(c, &video_preprocess.Error{Code: video_preprocess.CodeInvalidConfig})
@@ -35,9 +45,6 @@ func VideoPreprocess() gin.HandlerFunc {
 			return
 		}
 
-		// Extract model from request body. This must happen before calling
-		// Processor, because no middleware before VideoPreprocess sets
-		// ContextKeyOriginalModel.
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			code := video_preprocess.CodeInvalidRequest
@@ -47,22 +54,16 @@ func VideoPreprocess() gin.HandlerFunc {
 			handleVideoPreprocessError(c, &video_preprocess.Error{Code: code})
 			return
 		}
-		inspection, err := ai_router.InspectStoredChatRequest(c, storage, false)
-		if err != nil || inspection.Demand.Model == "" {
-			handleVideoPreprocessError(c, &video_preprocess.Error{Code: video_preprocess.CodeInvalidRequest})
-			return
-		}
 		c.Request.Body = io.NopCloser(storage)
-
-		userID := c.GetInt(string(constant.ContextKeyUserId))
-
-		result, err := processor.Process(c.Request.Context(), video_preprocess.ProcessInput{
-			UserID:     userID,
-			Model:      inspection.Demand.Model,
-			Ctx:        c,
-			Inspection: &inspection,
-		})
-
+		if input.Format == types.RelayFormatOpenAI {
+			inspection, err := ai_router.InspectStoredChatRequest(c, storage, false)
+			if err != nil || inspection.Demand.Model == "" {
+				handleVideoPreprocessError(c, &video_preprocess.Error{Code: video_preprocess.CodeInvalidRequest})
+				return
+			}
+			input.Model, input.Inspection = inspection.Demand.Model, &inspection
+		}
+		result, err := processor.Process(c.Request.Context(), input)
 		if err != nil {
 			handleVideoPreprocessError(c, err)
 			return

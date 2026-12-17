@@ -16,6 +16,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	ai_router "github.com/QuantumNous/new-api/service/ai_router"
 	"github.com/QuantumNous/new-api/setting/video_preprocess_setting"
 
@@ -215,6 +216,93 @@ func TestRemoteVideosShareExistingFramePipelineAndCleanFiles(t *testing.T) {
 	assert.Empty(t, entries)
 	assert.Zero(t, p.Snapshot().RunningJobs)
 	assert.Zero(t, p.Snapshot().TempStorageBytes)
+
+	const remote = "https://video.example.test/video.mp4?signed=SECRET"
+	for _, tc := range []struct {
+		format     types.RelayFormat
+		body, jpeg string
+	}{
+		{types.RelayFormatOpenAIResponses,
+			`{"input":[{"role":"user","content":[{"type":"input_image","image_url":"KEEP"},{"type":"input_file","file_data":"DATA"}]},{"role":"user","content":[{"type":"input_video","video_url":{"url":"REMOTE"}}]}],"model":"kimi-k3"}`,
+			`"image_url":"data:image/jpeg;base64,`},
+		{types.RelayFormatClaude,
+			`{"model":"kimi-k3","messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"video/mp4","data":"BASE64"}},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"KEEP"}},{"type":"video","source":{"type":"url","url":"REMOTE"}}]}]}`,
+			`"media_type":"image/jpeg"`},
+		{types.RelayFormatGemini,
+			`{"contents":[{"parts":[{"inline_data":{"data":"BASE64","mime_type":"video/mp4"}},{"fileData":{"mimeType":"image/png","fileUri":"KEEP"}},{"file_data":{"file_uri":"REMOTE","mime_type":"video/mp4"}}]}]}`,
+			`"mimeType":"image/jpeg"`},
+	} {
+		t.Run(string(tc.format), func(t *testing.T) {
+			cfg.Rewrite.MaxImagesPerRequest = 3
+			cfg.IncludeTimestamps = false
+			require.NoError(t, p.SetConfig(cfg))
+			original := strings.NewReplacer("REMOTE", remote, "DATA", dataURL, "BASE64", encoded).Replace(tc.body)
+			before := requests.Load()
+			request := ProcessInput{Format: tc.format, Model: "kimi-k3", Body: []byte(original)}
+			result, err := p.Process(t.Context(), request)
+			require.NoError(t, err)
+			assert.Equal(t, int32(2), requests.Load()-before)
+			assert.Equal(t, 1, result.ExistingImages)
+			assert.Equal(t, 2, result.ExtractedFrames)
+			rewritten := string(result.RewrittenBody())
+			assert.Equal(t, 2, strings.Count(rewritten, tc.jpeg))
+			assert.Contains(t, rewritten, "KEEP")
+			assert.NotContains(t, rewritten, "时间戳")
+			assert.NotContains(t, rewritten, encoded)
+			assert.NotContains(t, rewritten, "SECRET")
+			assert.NotContains(t, rewritten, "video.example.test")
+			assert.Zero(t, p.Snapshot().TempStorageBytes)
+
+			cfg.Rewrite.MaxImagesPerRequest = 2
+			require.NoError(t, p.SetConfig(cfg))
+			_, err = p.Process(t.Context(), request)
+			require.Error(t, err)
+			assert.Equal(t, CodeImageLimitExceeded, CodeOf(err))
+			assert.Equal(t, int32(2), requests.Load()-before, "no download on budget rejection")
+		})
+	}
+}
+
+func TestNativeVideoRequestGates(t *testing.T) {
+	cfg := testEngineConfig(t)
+	cfg.MaxVideosPerRequest = 1
+	p, err := NewProcessor(cfg)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name                      string
+		format                    types.RelayFormat
+		model, body, bypass, code string
+	}{
+		{"Responses plain input", types.RelayFormatOpenAIResponses, "", `{"model":"kimi-k3","input":"video_url","tools":[{"input_video":"ignored"}]}`, BypassReasonNoVideo, ""},
+		{"Responses non-video file", types.RelayFormatOpenAIResponses, "", `{"model":"kimi-k3","input":[{"content":[{"type":"input_file","file_data":"data:application/pdf;base64,AAAA"}]}]}`, BypassReasonNoVideo, ""},
+		{"Claude other model", types.RelayFormatClaude, "", `{"messages":[{"content":[{"type":"video","source":{"type":"url","url":"https://example.test"}}]}],"model":"other"}`, BypassReasonModelNotTarget, ""},
+		{"Gemini model from URL", types.RelayFormatGemini, "other", `{"model":"kimi-k3","contents":[{"parts":[{"inlineData":{"mimeType":"video/mp4","data":"!"}}]}]}`, BypassReasonModelNotTarget, ""},
+		{"Gemini audio and function data", types.RelayFormatGemini, "kimi-k3", `{"contents":[{"parts":[{"inlineData":{"mimeType":"audio/mp4","data":"AAAA"}},{"functionCall":{"args":{"inlineData":{"mimeType":"video/mp4"}}}}]}]}`, BypassReasonNoVideo, ""},
+		{"Gemini conflicting sources", types.RelayFormatGemini, "kimi-k3", `{"contents":[{"parts":[{"inlineData":{"mimeType":"image/png"},"inline_data":{"mime_type":"video/mp4"}}]}]}`, "", CodeInvalidRequest},
+		{"Gemini corrupt inline", types.RelayFormatGemini, "kimi-k3", `{"contents":[{"parts":[{"inlineData":{"mimeType":"video/mp4","data":"!!!!"}}]}]}`, "", CodeInvalidBase64},
+		{"Gemini disabled remote", types.RelayFormatGemini, "kimi-k3", `{"contents":[{"parts":[{"fileData":{"mimeType":"video/mp4","fileUri":"https://example.test/download"}}]}]}`, "", CodeInvalidDataURL},
+		{"Claude duplicate content", types.RelayFormatClaude, "", `{"model":"kimi-k3","messages":[{"content":[],"content":[]}]}`, "", CodeInvalidRequest},
+		{"Claude invalid media type", types.RelayFormatClaude, "", `{"model":"kimi-k3","messages":[{"content":[{"type":"video","source":{"type":"base64","media_type":"image/jpeg","data":"AAAA"}}]}]}`, "", CodeUnsupportedFormat},
+		{"Responses absent URL", types.RelayFormatOpenAIResponses, "", `{"model":"kimi-k3","input":[{"content":[{"type":"input_video"}]}]}`, "", CodeInvalidDataURL},
+		{"Responses duplicate model", types.RelayFormatOpenAIResponses, "", `{"model":"other","model":"kimi-k3","input":[]}`, "", CodeInvalidRequest},
+		{"Responses trailing JSON", types.RelayFormatOpenAIResponses, "", `{"model":"kimi-k3","input":[]}{}`, "", CodeInvalidRequest},
+		{"Responses too many videos", types.RelayFormatOpenAIResponses, "", `{"model":"kimi-k3","input":[{"content":[{"type":"video_url","video_url":"x"},{"type":"input_video","url":"y"}]}]}`, "", CodeTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := p.Process(t.Context(), ProcessInput{Format: tc.format, Model: tc.model, Body: []byte(tc.body)})
+			if tc.code != "" {
+				require.Error(t, err)
+				assert.Equal(t, tc.code, CodeOf(err))
+				assert.Nil(t, result)
+			} else {
+				require.NoError(t, err)
+				assert.True(t, result.Bypassed)
+				assert.Equal(t, tc.bypass, result.BypassReason)
+			}
+			assert.Zero(t, p.Snapshot().RunningJobs)
+			assert.Zero(t, p.Snapshot().TempStorageBytes)
+		})
+	}
 }
 
 func TestRemotePolicyAndStorageRejectBeforeFetching(t *testing.T) {

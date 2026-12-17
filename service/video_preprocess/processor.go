@@ -132,12 +132,16 @@ func processVideoStage(ctx context.Context, input ProcessVideoInput, opts Option
 
 	// Remote acquisition and Base64 decoding produce the same local input.
 	// The original URL is never passed to a media subprocess.
-	remote := !strings.HasPrefix(input.Video.URL, "data:")
+	remote := input.Video.inlineMIME == "" && !strings.HasPrefix(input.Video.URL, "data:")
 	var dataURL videoDataURL
 	if !remote {
 		result.SourceType = "data"
 		var decodedSize int64
-		dataURL, decodedSize, err = parseVideoDataURL(input.Video.URL, opts.AllowedMIMETypes)
+		if input.Video.inlineMIME != "" {
+			dataURL, decodedSize, err = parseInlineVideo(input.Video.inlineMIME, input.Video.URL, opts.AllowedMIMETypes)
+		} else {
+			dataURL, decodedSize, err = parseVideoDataURL(input.Video.URL, opts.AllowedMIMETypes)
+		}
 		if err != nil {
 			return result, err
 		}

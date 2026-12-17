@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"sort"
 	"strconv"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
 // jpegDataURLPrefix is the Data URL prefix every exported frame is written
@@ -29,7 +29,7 @@ type Frame struct {
 // FrameSet holds the frames extracted from one video of the request, matched to
 // VideoPart.Index.
 type FrameSet struct {
-	// VideoIndex is the 1-based video number reported by ScanChatRequest.
+	// VideoIndex is the 1-based video number in the request layout.
 	VideoIndex int
 	Frames     []Frame
 }
@@ -54,7 +54,7 @@ type RewriteLimits struct {
 
 // RewriteInput is the complete input of one rewrite.
 type RewriteInput struct {
-	// Body is the original Chat Completions request.
+	// Body is the original request.
 	Body []byte
 	// Layout is the scan of exactly that body.
 	Layout *RequestLayout
@@ -87,15 +87,14 @@ type RewriteResult struct {
 	RewrittenBodyBytes int64
 }
 
-// Rewrite replaces every located `video_url` part with its video header, one
-// timestamped image part per frame and the corresponding JPEG Data URL, in
+// Rewrite replaces every located video part with its video header and one
+// protocol-native timestamped image part per frame, in
 // place. Customer text, tools, existing images, unknown extension fields and
 // the relative order of all of them are preserved, and the original Base64 is
 // removed from the result.
 //
-// Frames are spliced into the original JSON from the last video backwards, so a
-// part never has to be re-encoded and no parser round trip can reorder or drop
-// unknown fields. The input body is never modified.
+// Parts are spliced in scan order, copying the untouched ranges once. The
+// input body is never modified.
 func Rewrite(ctx context.Context, input RewriteInput) (*RewriteResult, error) {
 	if err := timeoutOrCancel(ctx); err != nil {
 		return nil, err
@@ -141,52 +140,39 @@ func Rewrite(ctx context.Context, input RewriteInput) (*RewriteResult, error) {
 			"request would carry "+strconv.Itoa(result.TotalImages)+" images, above the configured limit of "+strconv.Itoa(max))
 	}
 
-	segments := make([]replacement, 0, len(layout.Videos))
+	markers := make([][]byte, 0, len(layout.Videos))
+	cursor := 0
 	for _, video := range layout.Videos {
-		marker, err := buildVideoMarker(video, framesByVideo[video.Index], input.IncludeTimestamps)
+		if video.offset < cursor || video.length <= 0 || video.offset > len(input.Body)-video.length {
+			return nil, newError(CodeRewriteFailed, "request video position is out of range")
+		}
+		cursor = video.offset + video.length
+		marker, err := buildVideoMarker(layout.format, video, framesByVideo[video.Index], input.IncludeTimestamps)
 		if err != nil {
 			return nil, err
 		}
 		for _, frame := range framesByVideo[video.Index] {
 			result.OutputImageBytes += int64(len(frame.JPEG))
 		}
-		segments = append(segments, replacement{
-			offset: video.offset,
-			length: video.length,
-			text:   marker,
-		})
+		markers = append(markers, marker)
+		result.RewrittenBodyBytes += int64(len(marker)) - int64(video.length)
 	}
 	if max := input.Limits.MaxOutputImageBytes; max > 0 && result.OutputImageBytes > max {
 		return nil, newError(CodeOutputTooLarge, "extracted frames exceed the configured output image budget")
 	}
 
-	// Splice from the end so earlier offsets stay valid.
-	sort.Slice(segments, func(i, j int) bool { return segments[i].offset > segments[j].offset })
-	body := input.Body
-	for _, segment := range segments {
-		if segment.offset < 0 || segment.offset+segment.length > len(body) {
-			return nil, newError(CodeRewriteFailed, "request video position is out of range")
-		}
-		replaced := make([]byte, 0, len(body)-segment.length+len(segment.text))
-		replaced = append(replaced, body[:segment.offset]...)
-		replaced = append(replaced, segment.text...)
-		replaced = append(replaced, body[segment.offset+segment.length:]...)
-		body = replaced
-	}
-
-	if max := input.Limits.MaxRewrittenBodyBytes; max > 0 && int64(len(body)) > max {
+	if max := input.Limits.MaxRewrittenBodyBytes; max > 0 && result.RewrittenBodyBytes > max {
 		return nil, newError(CodeOutputTooLarge, "rewritten request body exceeds the configured body budget")
 	}
-	result.Body = body
-	result.RewrittenBodyBytes = int64(len(body))
+	body := make([]byte, 0, result.RewrittenBodyBytes)
+	cursor = 0
+	for i, video := range layout.Videos {
+		body = append(body, input.Body[cursor:video.offset]...)
+		body = append(body, markers[i]...)
+		cursor = video.offset + video.length
+	}
+	result.Body = append(body, input.Body[cursor:]...)
 	return result, nil
-}
-
-// replacement is one in-place video substitution.
-type replacement struct {
-	offset int
-	length int
-	text   []byte
 }
 
 // indexFrames maps each video number onto its frames, rejecting missing,
@@ -214,16 +200,15 @@ func indexFrames(layout *RequestLayout, sets []FrameSet) (map[int][]Frame, error
 	return byVideo, nil
 }
 
-// buildVideoMarker renders what replaces one video_url part: the header text,
-// then for every frame an optional timestamp marker followed by the JPEG Data
-// URL part.
+// buildVideoMarker renders the header text, then for every frame an optional
+// timestamp marker followed by a JPEG image in the client's protocol.
 //
 // The result is the comma-separated run of parts without an enclosing array,
 // because the part is always an element of the message content array — the
 // caller splices it exactly where the video part was, so the parts stay
 // siblings of the customer's text and images instead of becoming a nested
 // array that providers would reject.
-func buildVideoMarker(video VideoPart, frames []Frame, includeTimestamps bool) ([]byte, error) {
+func buildVideoMarker(format types.RelayFormat, video VideoPart, frames []Frame, includeTimestamps bool) ([]byte, error) {
 	number := strconv.Itoa(video.Index)
 	// The frame count is rendered once: it is the denominator of every marker
 	// and must match the number of images that actually follow.
@@ -241,10 +226,19 @@ func buildVideoMarker(video VideoPart, frames []Frame, includeTimestamps bool) (
 		return nil
 	}
 
-	if err := appendPart(map[string]any{
-		"type": contentTypeText,
-		"text": "以下图片来自视频 " + number + "，按时间顺序动态采样。",
-	}); err != nil {
+	appendText := func(text string) error {
+		part := map[string]any{"text": text}
+		switch format {
+		case types.RelayFormatOpenAIResponses:
+			part["type"] = contentTypeInputText
+		case types.RelayFormatGemini:
+			// Gemini uses the text field itself as the discriminator.
+		default:
+			part["type"] = contentTypeText
+		}
+		return appendPart(part)
+	}
+	if err := appendText("以下图片来自视频 " + number + "，按时间顺序动态采样。"); err != nil {
 		return nil, err
 	}
 	for frameIndex, frame := range frames {
@@ -252,19 +246,27 @@ func buildVideoMarker(video VideoPart, frames []Frame, includeTimestamps bool) (
 			return nil, newError(CodeRewriteFailed, "video "+number+" produced an empty frame")
 		}
 		if includeTimestamps {
-			if err := appendPart(map[string]any{
-				"type": contentTypeText,
-				"text": "视频 " + number +
-					"，帧 " + strconv.Itoa(frameIndex+1) + "/" + total +
-					"，时间戳 " + formatTimestamp(frame.Timestamp),
-			}); err != nil {
+			label := "视频 " + number + "，帧 " + strconv.Itoa(frameIndex+1) + "/" + total +
+				"，时间戳 " + formatTimestamp(frame.Timestamp)
+			if err := appendText(label); err != nil {
 				return nil, err
 			}
 		}
-		if err := appendPart(map[string]any{
-			"type":      contentTypeImageURL,
-			"image_url": map[string]any{"url": jpegDataURLPrefix + base64.StdEncoding.EncodeToString(frame.JPEG)},
-		}); err != nil {
+		data := base64.StdEncoding.EncodeToString(frame.JPEG)
+		var image map[string]any
+		switch format {
+		case types.RelayFormatOpenAIResponses:
+			image = map[string]any{"type": contentTypeInputImage, "image_url": jpegDataURLPrefix + data}
+		case types.RelayFormatClaude:
+			image = map[string]any{"type": contentTypeImage, "source": map[string]string{
+				"type": "base64", "media_type": "image/jpeg", "data": data,
+			}}
+		case types.RelayFormatGemini:
+			image = map[string]any{"inlineData": map[string]string{"mimeType": "image/jpeg", "data": data}}
+		default:
+			image = map[string]any{"type": contentTypeImageURL, "image_url": map[string]string{"url": jpegDataURLPrefix + data}}
+		}
+		if err := appendPart(image); err != nil {
 			return nil, err
 		}
 	}

@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// VideoInput is one video Data URL supplied by the caller. The engine never
+// VideoInput represents one inline or remote video. The engine never
 // keeps a decoded copy of it in memory and never writes it under a name taken
 // from the client.
 type VideoInput struct {
@@ -21,13 +21,16 @@ type VideoInput struct {
 	// Result.Videos so a caller can map frames back to the content block it
 	// extracted the video from, and is never used to build a path.
 	Index int
+
+	// With inlineMIME set, URL contains only the raw Base64 payload. Avoid
+	// allocating another video-sized string to synthesize a Data URL.
+	inlineMIME string
 }
 
 // videoDataURL is the parsed shape of a video Data URL.
 type videoDataURL struct {
-	mime      string
-	parameter string
-	payload   string
+	mime    string
+	payload string
 
 	// padded reports whether the base64 payload ended in '='. Padded and
 	// unpadded payloads are both accepted; see SizeHint.
@@ -51,8 +54,7 @@ func (u videoDataURL) SizeHint() int64 {
 //   - the scheme must be "data:";
 //   - the media type must carry a base64 marker and a video/* MIME type;
 //   - the MIME type must be in the caller's allowlist when one is supplied;
-//   - remote URLs (http, https, rtsp, ...) are rejected: V1 deliberately does
-//     not download customer video, which keeps SSRF out of the request path;
+//   - remote URLs are handled separately by the restricted downloader;
 //   - the payload must be valid, canonical base64.
 //
 // It returns the decoded payload length estimate, not the payload itself.
@@ -72,10 +74,6 @@ func parseVideoDataURL(raw string, allowedMIMEs []string) (videoDataURL, int64, 
 		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "data URL is missing its payload separator")
 	}
 	payload := raw[comma+1:]
-	if payload == "" {
-		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "data URL payload is empty")
-	}
-
 	meta := raw[len("data:"):comma]
 	parts := strings.Split(meta, ";")
 	mediaType := parts[0]
@@ -104,6 +102,13 @@ func parseVideoDataURL(raw string, allowedMIMEs []string) (videoDataURL, int64, 
 		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "unsupported data URL parameter")
 	}
 
+	return parseInlineVideo(mediaType, payload, allowedMIMEs)
+}
+
+func parseInlineVideo(mediaType, payload string, allowedMIMEs []string) (videoDataURL, int64, error) {
+	if payload == "" {
+		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "video payload is empty")
+	}
 	mime := strings.ToLower(strings.TrimSpace(mediaType))
 	group, _, ok := strings.Cut(mime, "/")
 	if !ok {
@@ -116,7 +121,7 @@ func parseVideoDataURL(raw string, allowedMIMEs []string) (videoDataURL, int64, 
 		return videoDataURL{}, 0, newError(CodeUnsupportedFormat, "video MIME type is not enabled")
 	}
 
-	u := videoDataURL{mime: mime, parameter: parameter, payload: payload}
+	u := videoDataURL{mime: mime, payload: payload}
 	u.padded = strings.HasSuffix(payload, "=")
 	if !u.padded {
 		// Accept unpadded payloads too, but require the alphabet to be intact

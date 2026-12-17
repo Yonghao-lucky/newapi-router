@@ -1,6 +1,9 @@
 package video_preprocess
 
 import (
+	"strings"
+
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/tidwall/gjson"
 )
 
@@ -17,8 +20,8 @@ const (
 	contentTypeInputImage = "input_image"
 )
 
-// VideoPart is one `video_url` content part located inside a Chat Completions
-// request. Its Index is the 1-based video number used in the rewritten marker
+// VideoPart is a video content part in the original request.
+// Its Index is the 1-based video number used in the rewritten marker
 // text; MessageIndex and PartIndex state where the part sits in the original
 // request so operators can follow a rewrite without seeing any payload.
 //
@@ -26,18 +29,23 @@ const (
 type VideoPart struct {
 	// Index is the 1-based video number within the request.
 	Index int
-	// MessageIndex is the 0-based index of the owning messages[] element.
+	// MessageIndex is the 0-based index of the owning message or content.
 	MessageIndex int
-	// PartIndex is the 0-based index of the part in messages[].content[].
+	// PartIndex is the 0-based index within its content or parts array.
 	PartIndex int
-	// URLBytes is the raw JSON payload length of the video_url.url value, i.e.
-	// the number of bytes the rewrite removes from the request for this video.
+	// URLBytes bounds the raw payload size for temporary storage reservations.
 	URLBytes int64
 
 	// offset and length locate the part value inside the scanned body so the
 	// rewrite can splice it in place without re-marshalling the whole request.
 	offset int
 	length int
+
+	// Native protocols identify a payload field within this part. Inline
+	// Base64 needs its declared MIME type to enter the shared Data URL path.
+	payloadPath string
+	inlineMIME  string
+	dataURL     bool
 }
 
 // RequestLayout is the result of locating video content in a request body. It
@@ -51,6 +59,7 @@ type RequestLayout struct {
 	// bodyBytes is the length of the scanned body; Rewrite refuses a body of a
 	// different length so stale offsets can never corrupt a request.
 	bodyBytes int
+	format    types.RelayFormat
 }
 
 // ScanChatRequest locates every `video_url` content part and counts the
@@ -84,11 +93,13 @@ func ScanChatRequest(body []byte) (*RequestLayout, error) {
 			}
 			switch part.Get("type").String() {
 			case contentTypeVideoURL:
+				url := videoURLValue(part)
 				layout.Videos = append(layout.Videos, VideoPart{
 					Index:        len(layout.Videos) + 1,
 					MessageIndex: messageIndex,
 					PartIndex:    partIndex,
-					URLBytes:     rawURLBytes(videoURLValue(part)),
+					URLBytes:     rawURLBytes(url),
+					dataURL:      strings.HasPrefix(url.Str, "data:"),
 					offset:       part.Index,
 					length:       len(part.Raw),
 				})
