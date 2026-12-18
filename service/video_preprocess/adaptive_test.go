@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"image"
 	"image/jpeg"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -183,6 +185,31 @@ func fixtureVideo(t *testing.T, kind string) string {
 	return "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(data)
 }
 
+func TestAdaptiveScoreAcrossRepeatedScenes(t *testing.T) {
+	black := make([]byte, 12)
+	spot := []byte{
+		0, 0, 0, 0,
+		0, 120, 0, 0,
+		0, 0, 0, 0,
+	}
+	var scorer frameScorer
+	first := scorer.score(black, black, 4, 3)
+	assert.Equal(t, 1.0, first.BlackRatio)
+	assert.Zero(t, first.Scene)
+	changed := scorer.score(spot, black, 4, 3)
+	assert.Equal(t, 10.0, changed.Luma)
+	assert.Equal(t, 11.0/12, changed.BlackRatio)
+	assert.Equal(t, 120.0/(12*255), changed.Motion)
+	assert.Equal(t, 1.0/12, changed.Scene)
+	assert.Equal(t, 90000.0, changed.Sharpness) // interior Laplacians are 480 and -120
+	repeated := scorer.score(spot, spot, 4, 3)
+	back := scorer.score(black, spot, 4, 3)
+	assert.Equal(t, changed.Scene, back.Scene)
+	assert.Equal(t, changed.Motion, back.Motion)
+	changed.Scene, changed.Motion = 0, 0
+	assert.Equal(t, changed, repeated)
+}
+
 func TestAdaptiveSamplingContentAndCoverage(t *testing.T) {
 	for _, kind := range []string{"static", "slides", "scenes", "motion", "black", "all-black"} {
 		t.Run(kind, func(t *testing.T) {
@@ -242,7 +269,7 @@ func TestAdaptiveSamplingContentAndCoverage(t *testing.T) {
 			for i, c := range selected {
 				timestamps[i] = c.Timestamp
 			}
-			require.NoError(t, exportJobWithTimestamps(context.Background(), kept.limits, kept.workspace.path("video.bin"), timestamps, kept.workspace.dir, kept.Metadata.RotationDegrees, kept))
+			require.NoError(t, exportJobWithTimestamps(t.Context(), kept.limits, timestamps, kept, new(image.RGBA)))
 			require.Len(t, kept.Frames, len(selected))
 			for _, frame := range kept.Frames {
 				data, err := os.ReadFile(frame.Path)
@@ -327,15 +354,211 @@ func TestAdaptiveRequestAndExportBudgets(t *testing.T) {
 	assert.GreaterOrEqual(t, result.ExtractedFrames, 4)
 	assert.LessOrEqual(t, result.RewrittenBodyBytes, int64(32000))
 	assert.Zero(t, processor.Snapshot().TempStorageBytes)
+	assert.Zero(t, processor.queue.Snapshot().TempStorageBytes)
 	cfg.Rewrite.MaxOutputImageBytes = 1
 	require.NoError(t, processor.SetConfig(cfg))
 	_, err = processor.Process(context.Background(), ProcessInput{Model: "kimi-k3", Body: []byte(videoBody("kimi-k3", 0, url))})
 	require.Error(t, err)
 	assert.Equal(t, CodeOutputTooLarge, CodeOf(err))
 	assert.Zero(t, processor.Snapshot().RunningJobs)
+	assert.Zero(t, processor.queue.Snapshot().TempStorageBytes)
 	entries, err := os.ReadDir(cfg.Media.TempRoot)
 	require.NoError(t, err)
 	assert.Empty(t, entries)
+}
+
+func TestInlineVideoReuseHonorsSelectionAndThreadBudget(t *testing.T) {
+	motion := fixtureVideo(t, "motion")
+	escaped := strings.ReplaceAll(motion, "/", `\/`)
+	other := fixtureVideo(t, "slides")
+	old := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(old) })
+	for _, tc := range []struct {
+		name, second string
+		budget       int
+		busy         bool
+		threads      []string
+	}{
+		{"same decoded bytes", escaped, 6, false, []string{"3", "3"}},
+		{"different selections", motion, 5, true, []string{"2", "2", "2"}},
+		{"different content", other, 6, true, []string{"2", "2", "2", "2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testEngineConfig(t)
+			cfg.Media.FFmpegThreads = 3
+			cfg.Rewrite.MaxImagesPerRequest = tc.budget
+			// Record the input decoder's thread count once per invocation,
+			// then run the real FFmpeg with the original arguments.
+			log := filepath.Join(t.TempDir(), "decoders")
+			t.Setenv("VIDEO_DECODER_LOG", log)
+			cfg.Media.FFmpegPath = filepath.Join(t.TempDir(), "observe")
+			script := `#!/bin/sh
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-threads" ]; then printf '%s\n' "$arg" >> "$VIDEO_DECODER_LOG"; break; fi
+  prev="$arg"
+done
+exec ffmpeg "$@"
+`
+			require.NoError(t, os.WriteFile(cfg.Media.FFmpegPath, []byte(script), 0700))
+			probes := filepath.Join(t.TempDir(), "probes")
+			t.Setenv("VIDEO_PROBE_LOG", probes)
+			cfg.Media.FFprobePath = filepath.Join(t.TempDir(), "observe-probe")
+			require.NoError(t, os.WriteFile(cfg.Media.FFprobePath, []byte("#!/bin/sh\necho probe >> \"$VIDEO_PROBE_LOG\"\nexec ffprobe \"$@\"\n"), 0700))
+			p, err := NewProcessor(cfg)
+			require.NoError(t, err)
+			if tc.busy {
+				held, err := p.queue.Acquire(t.Context(), AcquireRequest{UserID: 2}, nil)
+				require.NoError(t, err)
+				defer p.queue.Release(held, nil)
+			}
+			body := videoBody("kimi-k3", 0, motion, tc.second)
+			result, err := p.Process(t.Context(), ProcessInput{Model: "kimi-k3", UserID: 1, Body: []byte(body)})
+			require.NoError(t, err)
+			starts, err := os.ReadFile(log)
+			require.NoError(t, err)
+			assert.Equal(t, tc.threads, strings.Fields(string(starts)))
+			probeStarts, err := os.ReadFile(probes)
+			require.NoError(t, err)
+			expectedProbes := 1
+			if tc.second == other {
+				expectedProbes = 2
+			}
+			assert.Len(t, strings.Fields(string(probeStarts)), expectedProbes)
+			require.Len(t, result.Videos, 2)
+			first, second := result.Videos[0], result.Videos[1]
+			assert.Equal(t, first.DecodedBytes+second.DecodedBytes, result.DecodedVideoBytes)
+			assert.Equal(t, first.ImageBytes+second.ImageBytes, result.OutputImageBytes)
+			assert.Equal(t, first.Frames+second.Frames, result.ExtractedFrames)
+			assert.Equal(t, result.ExtractedFrames, bytes.Count(result.RewrittenBody(), []byte(jpegDataURLPrefix)))
+			if tc.second == escaped {
+				assert.Equal(t, first.ImageBytes, second.ImageBytes)
+			}
+			if tc.budget == 5 {
+				assert.Equal(t, 3, first.Frames)
+				assert.Equal(t, 2, second.Frames)
+			}
+			assert.Zero(t, p.queue.Snapshot().TempStorageBytes)
+			assert.Zero(t, p.Snapshot().TempStorageBytes)
+		})
+	}
+}
+
+func TestRepeatedInlineVideoChecksEachDeclaredMIME(t *testing.T) {
+	video := fixtureVideo(t, "motion")
+	cfg := testEngineConfig(t)
+	cfg.AllowedMIMETypes = []string{"video/mp4", "video/webm"}
+	p, err := NewProcessor(cfg)
+	require.NoError(t, err)
+	conflict := strings.Replace(video, "video/mp4", "video/webm", 1)
+	out, err := p.Process(t.Context(), ProcessInput{Model: "kimi-k3", Body: []byte(videoBody("kimi-k3", 0, video, conflict))})
+	require.Error(t, err)
+	assert.Nil(t, out)
+	assert.Equal(t, CodeUnsupportedFormat, CodeOf(err))
+	assert.Equal(t, "video MIME type contradicts its container", MessageOf(err))
+	assert.Zero(t, p.Snapshot().TempStorageBytes)
+}
+
+func TestRepeatedVideoUsesItsOwnJPEGAllowance(t *testing.T) {
+	video := fixtureVideo(t, "motion")
+	cfg := testEngineConfig(t)
+	cfg.Rewrite.MaxImagesPerRequest = 3
+	cfg.Media.JPEGQuality = 82
+	p, err := NewProcessor(cfg)
+	require.NoError(t, err)
+	single := ProcessInput{Model: "kimi-k3", Body: []byte(videoBody("kimi-k3", 0, video))}
+	full, err := p.Process(t.Context(), single)
+	require.NoError(t, err)
+	cfg.Media.JPEGQuality = 67
+	require.NoError(t, p.SetConfig(cfg))
+	reduced, err := p.Process(t.Context(), single)
+	require.NoError(t, err)
+	require.Less(t, reduced.OutputImageBytes, full.OutputImageBytes)
+
+	// The first half of this budget requires a quality downgrade. The
+	// remaining bytes are exactly enough for the original quality.
+	cfg.Media.JPEGQuality = 82
+	cfg.Rewrite.MaxImagesPerRequest = 6
+	cfg.Rewrite.MaxOutputImageBytes = reduced.OutputImageBytes + full.OutputImageBytes
+	require.NoError(t, p.SetConfig(cfg))
+	both, err := p.Process(t.Context(), ProcessInput{Model: "kimi-k3", Body: []byte(videoBody("kimi-k3", 0, video, video))})
+	require.NoError(t, err)
+	require.Len(t, both.Videos, 2)
+	assert.Equal(t, reduced.OutputImageBytes, both.Videos[0].ImageBytes)
+	assert.Equal(t, full.OutputImageBytes, both.Videos[1].ImageBytes)
+	assert.Equal(t, cfg.Rewrite.MaxOutputImageBytes, both.OutputImageBytes)
+}
+
+func TestAdaptiveDowngradeKeepsPriorityAndExactFramesInOneDecode(t *testing.T) {
+	cfg := testEngineConfig(t)
+	url := fixtureVideo(t, "motion")
+	video, err := NewMediaEngine().ProbeAndKeep(t.Context(), url, cfg.Media, cfg.AllowedMIMETypes, 1)
+	require.NoError(t, err)
+	defer video.Cleanup()
+	analysis, err := analyzeVideo(t.Context(), video, cfg.Analysis)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(analysis.Candidates), 7)
+	job := exportJob{
+		videoPath: video.workspace.path("video.bin"), outputDir: t.TempDir(),
+		width: video.Metadata.Width, height: video.Metadata.Height, ffmpegThreads: 1,
+		quality: 40, maxLongSide: 256, minimumFrames: 2,
+	}
+	for _, c := range analysis.Candidates[:7] {
+		job.timestamps = append(job.timestamps, c.Timestamp)
+		job.values = append(job.values, c)
+	}
+	limits := video.limits
+	full, fullQuality, err := attemptExportWithDowngrade(t.Context(), limits.FFmpegPath, job, limits, new(image.RGBA))
+	require.NoError(t, err)
+	assert.True(t, fullQuality)
+	require.Len(t, full, 7)
+	for _, tc := range []struct {
+		name   string
+		values []float64
+		keep   []int
+	}{
+		{"drop future and preceding frames", []float64{9, 2, 3, 4, 5, 8, 1}, []int{0, 5}},
+		{"equal scores drop the middle", make([]float64, 7), []int{0, 6}},
+		{"minimum cannot fit", make([]float64, 7), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job.outputDir = t.TempDir()
+			for i, value := range tc.values {
+				job.values[i].Value = value
+			}
+			starts := 0
+			limits.processChanged = func(delta int) {
+				if delta > 0 {
+					starts++
+				}
+			}
+			limits.MaxTotalImageBytes = 1
+			if len(tc.keep) > 0 {
+				limits.MaxTotalImageBytes = full[tc.keep[0]].Bytes + full[tc.keep[1]].Bytes
+			}
+			frames, fullQuality, err := attemptExportWithDowngrade(t.Context(), limits.FFmpegPath, job, limits, new(image.RGBA))
+			assert.False(t, fullQuality)
+			assert.Equal(t, 1, starts)
+			files, readErr := os.ReadDir(job.outputDir)
+			require.NoError(t, readErr)
+			assert.Len(t, files, len(tc.keep))
+			if tc.keep == nil {
+				require.Error(t, err)
+				assert.Equal(t, CodeOutputTooLarge, CodeOf(err))
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, frames, len(tc.keep))
+			for i, original := range tc.keep {
+				assert.Equal(t, full[original].TimestampSeconds, frames[i].TimestampSeconds)
+				want, err := os.ReadFile(full[original].Path)
+				require.NoError(t, err)
+				got, err := os.ReadFile(frames[i].Path)
+				require.NoError(t, err)
+				assert.Equal(t, want, got)
+			}
+		})
+	}
 }
 
 func TestAdaptiveAnalysisFailureNeverFallsBack(t *testing.T) {
@@ -377,6 +600,36 @@ func TestAdaptiveAnalysisFailureNeverFallsBack(t *testing.T) {
 			assert.Zero(t, processor.Snapshot().RunningJobs)
 		})
 	}
+}
+
+func TestAdaptiveAnchorsAndEventNeighbours(t *testing.T) {
+	cfg := AnalysisConfig{TemporalWeight: 0.25, MinGapSeconds: 1, BlackThreshold: 0.9}
+	candidates := make([]FrameCandidate, 10)
+	for i := range candidates {
+		candidates[i] = FrameCandidate{
+			Timestamp: float64(i), SourcePTS: int64(i * 100), Hash: uint64(i),
+			Sharpness: 10, Luma: 100, Value: 1,
+		}
+	}
+	// Minimum anchors may repeat a slide. The frame at 0 is a duplicate
+	// only of the first anchor and must stay excluded after the second.
+	candidates[2].Hash, candidates[7].Hash = 0, 0
+	candidates[0].Luma, candidates[7].Luma = 89, 111
+	candidates[7].Value, candidates[7].Scene = 1.1, 0.1
+	want := []FrameCandidate{candidates[1], candidates[2], candidates[3], candidates[6], candidates[7]}
+	want[1].Value, want[4].Value = 1.25, 1.35
+	selected, err := selectAdaptiveFrames(t.Context(), &VideoAnalysis{Candidates: candidates}, 10, 5, 2, cfg)
+	require.NoError(t, err)
+	assert.Equal(t, want, selected, "the strongest event at 7 keeps its left neighbour at 6")
+}
+
+func TestUniformCandidatesChooseNearestSourceFrame(t *testing.T) {
+	candidates := []FrameCandidate{
+		{Timestamp: 0}, {Timestamp: 2, Value: 0.5}, {Timestamp: 3},
+		{Timestamp: 6}, {Timestamp: 8, Value: 0.5}, {Timestamp: 9},
+	}
+	// At 2.5 prefer the earlier tied frame. At 7.5 the closer one is later.
+	assert.Equal(t, []FrameCandidate{{Timestamp: 2}, {Timestamp: 8}}, selectUniformCandidates(candidates, 10, 2))
 }
 
 func TestAdaptiveBudgetWeightsAndQualityFilters(t *testing.T) {

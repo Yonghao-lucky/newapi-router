@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"errors"
 	"io"
 	"strconv"
@@ -45,6 +46,10 @@ func VideoPreprocess() gin.HandlerFunc {
 			return
 		}
 
+		if err := c.Request.Context().Err(); err != nil {
+			handleVideoPreprocessError(c, err)
+			return
+		}
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			code := video_preprocess.CodeInvalidRequest
@@ -57,6 +62,10 @@ func VideoPreprocess() gin.HandlerFunc {
 		c.Request.Body = io.NopCloser(storage)
 		if input.Format == types.RelayFormatOpenAI {
 			inspection, err := ai_router.InspectStoredChatRequest(c, storage, false)
+			if ctxErr := c.Request.Context().Err(); ctxErr != nil {
+				handleVideoPreprocessError(c, ctxErr)
+				return
+			}
 			if err != nil || inspection.Demand.Model == "" {
 				handleVideoPreprocessError(c, &video_preprocess.Error{Code: video_preprocess.CodeInvalidRequest})
 				return
@@ -84,7 +93,15 @@ func handleVideoPreprocessError(c *gin.Context, err error) {
 	}
 	code := video_preprocess.CodeOf(err)
 	if code == "" {
-		code = video_preprocess.CodeInternal
+		switch {
+		case errors.Is(err, context.Canceled):
+			code = video_preprocess.CodeProcessingCanceled
+		case errors.Is(err, context.DeadlineExceeded):
+			code = video_preprocess.CodeProcessingTimeout
+		default:
+			code = video_preprocess.CodeInternal
+		}
+		err = &video_preprocess.Error{Code: code}
 	}
 	if retryAfter, ok := video_preprocess.RetryAfterForError(err); ok {
 		c.Header("Retry-After", strconv.FormatInt(retryAfter, 10))

@@ -1,13 +1,20 @@
 package video_preprocess
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"io"
 	"math/bits"
 	"os"
+	"strconv"
 	"strings"
 )
+
+// Limit the metadata before the comma independently from the video's byte
+// budget, including when a malformed field contains no comma at all.
+const maxVideoDataURLHeader = 64 << 10
 
 // VideoInput represents one inline or remote video. The engine never
 // keeps a decoded copy of it in memory and never writes it under a name taken
@@ -22,27 +29,33 @@ type VideoInput struct {
 	// extracted the video from, and is never used to build a path.
 	Index int
 
-	// With inlineMIME set, URL contains only the raw Base64 payload. Avoid
-	// allocating another video-sized string to synthesize a Data URL.
+	// The request processor borrows a Data URL or raw Base64 directly from
+	// the request. Only raw Base64 has a separate inline MIME type.
+	inline     []byte
+	stream     *io.SectionReader
 	inlineMIME string
 }
 
 // videoDataURL is the parsed shape of a video Data URL.
 type videoDataURL struct {
 	mime    string
-	payload string
+	payload []byte
+	stream  *bufio.Reader
+	rawSize int64
 
 	// padded reports whether the base64 payload ended in '='. Padded and
 	// unpadded payloads are both accepted; see SizeHint.
 	padded bool
 }
 
-// SizeHint returns the exact number of bytes the payload decodes to. The
-// value is derived from the payload length, so it is available without
-// decoding anything.
+// SizeHint is exact for an in-memory payload. JSON escapes make the
+// streamed length unknown, so enforce that limit incrementally.
 func (u videoDataURL) SizeHint() int64 {
 	if u.padded {
-		padding := len(u.payload) - len(strings.TrimRight(u.payload, "="))
+		padding := 1
+		if bytes.HasSuffix(u.payload, []byte("==")) {
+			padding++
+		}
 		return int64(base64.StdEncoding.DecodedLen(len(u.payload)) - padding)
 	}
 	return int64(base64.StdEncoding.WithPadding(base64.NoPadding).DecodedLen(len(u.payload)))
@@ -58,71 +71,70 @@ func (u videoDataURL) SizeHint() int64 {
 //   - the payload must be valid, canonical base64.
 //
 // It returns the decoded payload length estimate, not the payload itself.
-func parseVideoDataURL(raw string, allowedMIMEs []string) (videoDataURL, int64, error) {
-	if raw == "" {
-		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "video url is empty")
-	}
-	if !strings.HasPrefix(raw, "data:") {
-		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "video url is not a data URL")
-	}
-
-	// Find the payload separator. The payload may contain any base64 character
-	// but never a second comma, so the first one wins and later commas stay in
-	// the payload where they are rejected by the decoder.
-	comma := strings.IndexByte(raw, ',')
+func parseVideoDataURL(raw []byte, allowedMIMEs []string) (videoDataURL, int64, error) {
+	comma := bytes.IndexByte(raw[:min(len(raw), maxVideoDataURLHeader+1)], ',')
 	if comma < 0 {
 		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "data URL is missing its payload separator")
 	}
-	payload := raw[comma+1:]
-	meta := raw[len("data:"):comma]
-	parts := strings.Split(meta, ";")
-	mediaType := parts[0]
-	if mediaType == "" {
-		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "data URL is missing a media type")
+	mediaType, err := videoDataURLType(raw[:comma])
+	if err != nil {
+		return videoDataURL{}, 0, err
 	}
+	return parseInlineVideo(mediaType, raw[comma+1:], allowedMIMEs)
+}
 
-	base64Encoded := false
-	var parameter string
-	for _, p := range parts[1:] {
-		trimmed := strings.TrimSpace(p)
-		if equalFoldASCII(trimmed, "base64") {
+func videoDataURLType(header []byte) (string, error) {
+	meta, ok := bytes.CutPrefix(header, []byte("data:"))
+	if !ok {
+		return "", newError(CodeInvalidDataURL, "video url is not a data URL")
+	}
+	mediaType, params, _ := bytes.Cut(meta, []byte(";"))
+	if len(mediaType) == 0 {
+		return "", newError(CodeInvalidDataURL, "data URL is missing a media type")
+	}
+	var base64Encoded, unsupported bool
+	for param := range bytes.SplitSeq(params, []byte(";")) {
+		trimmed := bytes.TrimSpace(param)
+		if len(trimmed) == 6 && equalFoldASCII(string(trimmed), "base64") {
 			base64Encoded = true
-			continue
-		}
-		if parameter == "" {
-			parameter = trimmed
+		} else if len(trimmed) != 0 {
+			unsupported = true
 		}
 	}
 	if !base64Encoded {
-		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "only base64 data URLs are supported")
+		return "", newError(CodeInvalidDataURL, "only base64 data URLs are supported")
 	}
-	// A non-base64 parameter such as "charset=utf-8" on a video data URL is a
-	// sign the payload is not what it claims to be.
-	if parameter != "" {
-		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "unsupported data URL parameter")
+	if unsupported {
+		return "", newError(CodeInvalidDataURL, "unsupported data URL parameter")
 	}
-
-	return parseInlineVideo(mediaType, payload, allowedMIMEs)
+	return string(mediaType), nil
 }
 
-func parseInlineVideo(mediaType, payload string, allowedMIMEs []string) (videoDataURL, int64, error) {
-	if payload == "" {
-		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "video payload is empty")
-	}
+func inlineVideoMIME(mediaType string, allowedMIMEs []string) (string, error) {
 	mime := strings.ToLower(strings.TrimSpace(mediaType))
 	group, _, ok := strings.Cut(mime, "/")
 	if !ok {
-		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "data URL media type is not a MIME type")
+		return "", newError(CodeInvalidDataURL, "data URL media type is not a MIME type")
 	}
 	if group != "video" {
-		return videoDataURL{}, 0, newError(CodeUnsupportedFormat, "data URL media type is not a video type")
+		return "", newError(CodeUnsupportedFormat, "data URL media type is not a video type")
 	}
 	if len(allowedMIMEs) > 0 && !containsFold(allowedMIMEs, mime) {
-		return videoDataURL{}, 0, newError(CodeUnsupportedFormat, "video MIME type is not enabled")
+		return "", newError(CodeUnsupportedFormat, "video MIME type is not enabled")
 	}
+	return mime, nil
+}
 
+func parseInlineVideo(mediaType string, payload []byte, allowedMIMEs []string) (videoDataURL, int64, error) {
+	if len(payload) == 0 {
+		return videoDataURL{}, 0, newError(CodeInvalidDataURL, "video payload is empty")
+	}
+	mime, err := inlineVideoMIME(mediaType, allowedMIMEs)
+	if err != nil {
+		return videoDataURL{}, 0, err
+	}
 	u := videoDataURL{mime: mime, payload: payload}
-	u.padded = strings.HasSuffix(payload, "=")
+	u.padded = payload[len(payload)-1] == '='
 	if !u.padded {
 		// Accept unpadded payloads too, but require the alphabet to be intact
 		// so a stray character is a decode failure and not silently dropped.
@@ -134,6 +146,108 @@ func parseInlineVideo(mediaType, payload string, allowedMIMEs []string) (videoDa
 	}
 
 	return u, u.SizeHint(), nil
+}
+
+// inlineString reads a string already validated by the JSON scanner. Only
+// ASCII escapes can contribute to Base64. Compact them in the caller's buffer,
+// finishing a split escape directly from the bounded source.
+type inlineString struct {
+	src  *io.SectionReader
+	left int64
+	tail [5]byte
+}
+
+func (s *inlineString) Read(dst []byte) (int, error) {
+	if s.left == 0 {
+		return 0, io.EOF
+	}
+	n, err := io.ReadFull(s.src, dst[:min(int64(len(dst)), s.left)])
+	if err != nil {
+		return 0, wrapError(CodeStorageFailed, "short read of video payload", err)
+	}
+	s.left -= int64(n)
+	raw := dst[:n]
+	written := 0
+	for {
+		i := bytes.IndexByte(raw, '\\')
+		if i < 0 {
+			return written + copy(dst[written:], raw), nil
+		}
+		written += copy(dst[written:], raw[:i])
+		raw = raw[i+1:]
+		escape := raw
+		size := 1
+		if len(raw) == 0 || raw[0] == 'u' && len(raw) < 5 {
+			// Escapes span at most five more bytes. Stay within the
+			// field even if the backing file has been truncated.
+			tail := s.tail[:]
+			copy(tail, raw)
+			if len(raw) == 0 {
+				if _, err := io.ReadFull(s.src, tail[:1]); err != nil {
+					return 0, newError(CodeStorageFailed, "short read of JSON escape")
+				}
+				s.left--
+			}
+			if tail[0] == 'u' {
+				missing := tail[max(1, len(raw)):]
+				if _, err := io.ReadFull(s.src, missing); err != nil {
+					return 0, newError(CodeStorageFailed, "short read of JSON escape")
+				}
+				s.left -= int64(len(missing))
+			}
+			escape = tail
+		}
+		switch escape[0] {
+		case '/':
+			dst[written] = '/'
+		case 'r':
+			dst[written] = '\r'
+		case 'n':
+			dst[written] = '\n'
+		case 'f':
+			dst[written] = '\f'
+		case 't':
+			dst[written] = '\t'
+		case 'u':
+			value, err := strconv.ParseUint(string(escape[1:5]), 16, 7)
+			if err != nil {
+				return 0, newError(CodeInvalidBase64, "video payload is not canonical base64")
+			}
+			dst[written] = byte(value)
+			size = 5
+		default:
+			return 0, newError(CodeInvalidBase64, "video payload is not canonical base64")
+		}
+		written++
+		raw = raw[min(len(raw), size):]
+	}
+}
+
+func parseStreamedVideo(video VideoInput, allowedMIMEs []string) (videoDataURL, error) {
+	size := 4096
+	if video.inlineMIME == "" {
+		size = int(min(video.stream.Size(), int64(maxVideoDataURLHeader+1)))
+	}
+	reader := bufio.NewReaderSize(&inlineString{src: video.stream, left: video.stream.Size()}, size)
+	mediaType := video.inlineMIME
+	if mediaType == "" {
+		header, err := reader.ReadSlice(',')
+		if err != nil {
+			if CodeOf(err) != "" {
+				return videoDataURL{}, err
+			}
+			return videoDataURL{}, newError(CodeInvalidDataURL, "invalid video data URL header")
+		}
+		mediaType, err = videoDataURLType(header[:len(header)-1])
+		if err != nil {
+			return videoDataURL{}, err
+		}
+	}
+	mime, err := inlineVideoMIME(mediaType, allowedMIMEs)
+	if err != nil {
+		return videoDataURL{}, err
+	}
+	return videoDataURL{mime: mime, stream: reader, rawSize: video.stream.Size()}, nil
 }
 
 // decodeVideoDataURL decodes the payload of u into dst, refusing to write more
@@ -150,40 +264,50 @@ func decodeVideoDataURL(ctx context.Context, u videoDataURL, dst io.Writer, maxB
 
 	payload := u.payload
 	const blockChars = 256 * 1024 // multiple of 4, roughly 192 KiB decoded
-
-	var (
-		written int64
-		buf     = make([]byte, base64.StdEncoding.DecodedLen(blockChars)+4)
-	)
-	for len(payload) > 0 {
+	var written int64
+	var encoded []byte
+	size := min(blockChars, len(payload))
+	if u.stream != nil {
+		size = int(min(int64(blockChars), max(1, u.rawSize)))
+		encoded = make([]byte, size)
+	}
+	buf := make([]byte, base64.RawStdEncoding.DecodedLen(size))
+	for len(payload) > 0 || u.stream != nil {
 		if err := timeoutOrCancel(ctx); err != nil {
 			return written, err
 		}
-		take := min(blockChars, len(payload))
-		// Never split a base64 quantum across blocks.
-		if take < len(payload) && take%4 != 0 {
-			take -= take % 4
+		var chunk []byte
+		if u.stream == nil {
+			take := min(blockChars, len(payload))
+			chunk, payload = payload[:take], payload[take:]
+		} else {
+			n, err := io.ReadFull(u.stream, encoded)
+			if err == io.EOF {
+				break
+			}
+			if err != nil && err != io.ErrUnexpectedEOF {
+				return written, err
+			}
+			chunk = encoded[:n]
 		}
-		if take == 0 {
-			take = len(payload)
-		}
-		chunk := payload[:take]
-		payload = payload[take:]
-
-		// Padded base64 may only terminate the payload. A '=' inside a chunk
-		// signals either corruption or a padded group straddling blocks.
-		if strings.ContainsRune(chunk, '=') && len(payload) > 0 {
-			return written, newError(CodeInvalidBase64, "base64 padding appears before the end of the payload")
-		}
-
-		if strings.ContainsAny(chunk, "\r\n") {
+		if bytes.IndexByte(chunk, '\r') >= 0 || bytes.IndexByte(chunk, '\n') >= 0 {
 			return written, newError(CodeInvalidBase64, "video payload is not canonical base64")
 		}
 		decoder := base64.RawStdEncoding.Strict()
-		if len(payload) == 0 && u.padded {
+		if chunk[len(chunk)-1] == '=' {
+			if u.stream != nil {
+				if _, err := u.stream.Peek(1); err != io.EOF {
+					if err != nil {
+						return written, err
+					}
+					return written, newError(CodeInvalidBase64, "base64 padding appears before the end of the payload")
+				}
+			} else if len(payload) != 0 {
+				return written, newError(CodeInvalidBase64, "base64 padding appears before the end of the payload")
+			}
 			decoder = base64.StdEncoding.Strict()
 		}
-		n, err := decoder.Decode(buf, []byte(chunk))
+		n, err := decoder.Decode(buf, chunk)
 		if err != nil {
 			return written, wrapError(CodeInvalidBase64, "video payload is not valid base64", err)
 		}
@@ -200,7 +324,7 @@ func decodeVideoDataURL(ctx context.Context, u videoDataURL, dst io.Writer, maxB
 		written += int64(n)
 	}
 	if written == 0 {
-		return 0, newError(CodeInvalidBase64, "video payload decoded to zero bytes")
+		return 0, newError(CodeInvalidDataURL, "video payload is empty")
 	}
 	return written, nil
 }

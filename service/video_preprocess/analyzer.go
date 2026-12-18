@@ -94,13 +94,15 @@ func analyzeVideo(ctx context.Context, kept *ProcessVideoResult, cfg AnalysisCon
 	if err := cmd.Start(); err != nil {
 		return nil, mediaCommandError(CodeDecodeFailed, err, "")
 	}
+	defer reapMediaCommand(cmd)
 	if limits.processChanged != nil {
 		limits.processChanged(1)
 		defer limits.processChanged(-1)
 	}
 	result := &VideoAnalysis{Complexity: 1}
 	current, previous := make([]byte, width*height), make([]byte, width*height)
-	for i := range cfg.CandidateLimit {
+	var scorer frameScorer
+	for range cfg.CandidateLimit {
 		_, err = io.ReadFull(stdout, current)
 		if err == io.EOF {
 			err = nil
@@ -109,10 +111,7 @@ func analyzeVideo(ctx context.Context, kept *ProcessVideoResult, cfg AnalysisCon
 		if err != nil {
 			break
 		}
-		candidate := scoreFrame(current, previous, width, height)
-		if i == 0 {
-			candidate.Scene, candidate.Motion = 0, 0
-		}
+		candidate := scorer.score(current, previous, width, height)
 		result.Candidates = append(result.Candidates, candidate)
 		current, previous = previous, current
 	}
@@ -220,41 +219,66 @@ func (w *analysisTimingWriter) readLine(line string) {
 	w.pts = append(w.pts, pts)
 }
 
-// scoreFrame measures histogram scene change, pixel motion, Laplacian variance,
-// black pixels and a 63-bit DCT pHash using only the current and previous frame.
-func scoreFrame(current, previous []byte, width, height int) FrameCandidate {
-	var histogram, oldHistogram [32]int
-	var c FrameCandidate
-	var lapSum, lapSquare float64
-	var lapCount int
-	for i, pixel := range current {
-		value := float64(pixel)
-		c.Luma += value
-		c.Motion += math.Abs(value - float64(previous[i]))
-		if pixel < 20 {
-			c.BlackRatio++
+// frameScorer retains only the preceding frame's statistics. Identical
+// pixels still yield a candidate with its own source PTS for temporal coverage.
+type frameScorer struct {
+	histogram [32]int
+	last      FrameCandidate
+	ready     bool
+}
+
+func (s *frameScorer) score(current, previous []byte, width, height int) FrameCandidate {
+	if s.ready && bytes.Equal(current, previous) {
+		s.last.Scene, s.last.Motion = 0, 0
+		return s.last
+	}
+
+	var histogram [32]int
+	var luma, motion, black int
+	var lapSum, lapSquare int64
+	for y := range height {
+		start := y * width
+		row := current[start : start+width]
+		old := previous[start : start+width]
+		for x, pixel := range row {
+			luma += int(pixel)
+			delta := int(pixel) - int(old[x])
+			motion += max(delta, -delta)
+			if pixel < 20 {
+				black++
+			}
+			histogram[pixel/8]++
 		}
-		histogram[int(pixel)/8]++
-		oldHistogram[int(previous[i])/8]++
-		x, y := i%width, i/width
-		if x > 0 && x < width-1 && y > 0 && y < height-1 {
-			lap := 4*value - float64(current[i-1]) - float64(current[i+1]) - float64(current[i-width]) - float64(current[i+width])
+		if y == 0 || y == height-1 {
+			continue
+		}
+		// Only interior pixels have all four neighbours. The bounded
+		// grayscale dimensions keep both integer sums exact.
+		above, below := current[start-width:start], current[start+width:start+2*width]
+		for x := 1; x < width-1; x++ {
+			lap := int64(4*int(row[x]) - int(row[x-1]) - int(row[x+1]) - int(above[x]) - int(below[x]))
 			lapSum += lap
 			lapSquare += lap * lap
-			lapCount++
 		}
 	}
+
 	count := float64(len(current))
-	c.Luma /= count
-	c.Motion /= count * 255
-	c.BlackRatio /= count
-	for i := range histogram {
-		c.Scene += math.Abs(float64(histogram[i]-oldHistogram[i])) / (2 * count)
+	c := FrameCandidate{
+		Luma:       float64(luma) / count,
+		BlackRatio: float64(black) / count,
+		Hash:       perceptualHash(current, width, height),
 	}
-	if lapCount > 0 {
-		c.Sharpness = max(0, lapSquare/float64(lapCount)-math.Pow(lapSum/float64(lapCount), 2))
+	if s.ready {
+		c.Motion = float64(motion) / (count * 255)
+		for i := range histogram {
+			c.Scene += math.Abs(float64(histogram[i]-s.histogram[i])) / (2 * count)
+		}
 	}
-	c.Hash = perceptualHash(current, width, height)
+	if width > 2 && height > 2 {
+		lapCount := float64((width - 2) * (height - 2))
+		c.Sharpness = max(0, float64(lapSquare)/lapCount-math.Pow(float64(lapSum)/lapCount, 2))
+	}
+	s.histogram, s.last, s.ready = histogram, c, true
 	return c
 }
 
@@ -287,8 +311,9 @@ func perceptualHash(gray []byte, width, height int) uint64 {
 			}
 		}
 	}
-	ordered := slices.Clone(coefficients[1:])
-	slices.Sort(ordered)
+	var ordered [63]float64
+	copy(ordered[:], coefficients[1:])
+	slices.Sort(ordered[:])
 	median := ordered[len(ordered)/2]
 	var hash uint64
 	for i, c := range coefficients[1:] {

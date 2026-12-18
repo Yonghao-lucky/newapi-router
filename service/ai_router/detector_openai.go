@@ -1,6 +1,7 @@
 package ai_router
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -58,16 +59,21 @@ type ChatInspection struct {
 }
 
 func InspectChatRequest(body io.Reader) (ChatInspection, error) {
-	return inspectChatRequest(body, false)
+	return inspectChatRequest(nil, body, false)
+}
+
+// InspectChatRequestWithContext supports cancellation while scanning stored media.
+func InspectChatRequestWithContext(ctx context.Context, body io.Reader) (ChatInspection, error) {
+	return inspectChatRequest(ctx, body, false)
 }
 
 // InspectChatRequestWithValidation shares the media scan without decoding or
 // retaining content/Base64. Validation is applied later to the matching policy.
 func InspectChatRequestWithValidation(body io.Reader) (ChatInspection, error) {
-	return inspectChatRequest(body, true)
+	return inspectChatRequest(nil, body, true)
 }
 
-func inspectChatRequest(body io.Reader, validate bool) (ChatInspection, error) {
+func inspectChatRequest(ctx context.Context, body io.Reader, validate bool) (ChatInspection, error) {
 	if body == nil {
 		return ChatInspection{}, errNilBody
 	}
@@ -76,12 +82,19 @@ func inspectChatRequest(body io.Reader, validate bool) (ChatInspection, error) {
 	if validate {
 		state.validation = &chatValidation{}
 	}
-	decoder := common.NewJSONTokenDecoder(body)
-	if err := scanChatRequest(decoder, state); err != nil {
-		return ChatInspection{Demand: state.routeDemand(), ModelNames: state.modelNames}, err
+	decoder := common.NewJSONTokenDecoderWithContext(ctx, body)
+	err := scanChatRequest(decoder, state)
+	if err == nil {
+		if _, endErr := decoder.Token(); endErr != io.EOF {
+			err = fmt.Errorf("unexpected data after request")
+		}
 	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return ChatInspection{Demand: state.routeDemand(), ModelNames: state.modelNames}, fmt.Errorf("unexpected data after request")
+	if ctx != nil && ctx.Err() != nil {
+		// Counts are for terminal telemetry only. Never cache an incomplete scan.
+		return ChatInspection{VideoCount: state.videoCount, ExistingImages: state.imageCount}, ctx.Err()
+	}
+	if err != nil {
+		return ChatInspection{Demand: state.routeDemand(), ModelNames: state.modelNames}, err
 	}
 	demand := state.routeDemand()
 	result := ChatInspection{Demand: demand, VideoCount: state.videoCount, ExistingImages: state.imageCount, ModelNames: state.modelNames}

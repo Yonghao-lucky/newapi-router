@@ -218,6 +218,15 @@ func TestRemoteVideosShareExistingFramePipelineAndCleanFiles(t *testing.T) {
 	assert.Zero(t, p.Snapshot().TempStorageBytes)
 
 	const remote = "https://video.example.test/video.mp4?signed=SECRET"
+	for _, size := range []int{1<<20 + 1, 6<<20 + 1} {
+		longURL := remote + strings.Repeat("x", size-len(remote))
+		_, err := p.Process(t.Context(), ProcessInput{Model: "kimi-k3", Body: []byte(videoBody("kimi-k3", 0, longURL))})
+		require.Error(t, err)
+		assert.Equal(t, CodeInvalidDataURL, CodeOf(err))
+		assert.Equal(t, "remote video URL is too long", PublicMessageForError(err))
+		assert.Equal(t, int32(2), requests.Load(), "oversized URLs must not reach the network")
+		assert.Zero(t, p.Snapshot().TempStorageBytes)
+	}
 	for _, tc := range []struct {
 		format     types.RelayFormat
 		body, jpeg string
@@ -274,6 +283,8 @@ func TestNativeVideoRequestGates(t *testing.T) {
 		model, body, bypass, code string
 	}{
 		{"Responses plain input", types.RelayFormatOpenAIResponses, "", `{"model":"kimi-k3","input":"video_url","tools":[{"input_video":"ignored"}]}`, BypassReasonNoVideo, ""},
+		{"fully escaped target", types.RelayFormatOpenAIResponses, "", `{"model":"\u006b\u0069\u006d\u0069\u002d\u006b\u0033","input":[]}`, BypassReasonNoVideo, ""},
+		{"long model with escaped target prefix", types.RelayFormatClaude, "", `{"model":"\u006b\u0069\u006d\u0069\u002d\u006b\u0033` + strings.Repeat("x", 4096) + `","messages":[]}`, BypassReasonModelNotTarget, ""},
 		{"Responses non-video file", types.RelayFormatOpenAIResponses, "", `{"model":"kimi-k3","input":[{"content":[{"type":"input_file","file_data":"data:application/pdf;base64,AAAA"}]}]}`, BypassReasonNoVideo, ""},
 		{"Claude other model", types.RelayFormatClaude, "", `{"messages":[{"content":[{"type":"video","source":{"type":"url","url":"https://example.test"}}]}],"model":"other"}`, BypassReasonModelNotTarget, ""},
 		{"Gemini model from URL", types.RelayFormatGemini, "other", `{"model":"kimi-k3","contents":[{"parts":[{"inlineData":{"mimeType":"video/mp4","data":"!"}}]}]}`, BypassReasonModelNotTarget, ""},

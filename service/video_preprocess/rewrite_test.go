@@ -1,11 +1,14 @@
 package video_preprocess
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -83,6 +86,35 @@ func TestScanChatRequestLocatesVideosAndImages(t *testing.T) {
 		raw := body[video.offset : video.offset+video.length]
 		assert.True(t, strings.HasPrefix(raw, `{"type":"video_url"`), raw)
 		assert.True(t, strings.HasSuffix(raw, `}`), raw)
+	}
+}
+
+func TestScanChatRequestEscapesAcrossBuffers(t *testing.T) {
+	// End the first decoder buffer with the backslash of a JSON escape.
+	start := `{"messages":[{"content":[{"video_url":{"u\u0072l" :   "data:video\/mp4;base64,`
+	padding := strings.Repeat("A", 4095-len(start))
+	end := `"},"type":"video_url"}, {"type":"text","text":"after"}]}],"stream":false}`
+	body := []byte(start + padding + `\/\u0042` + end)
+	layout, err := ScanChatRequest(body)
+	require.NoError(t, err)
+	require.Len(t, layout.Videos, 1)
+	source := admittedBody{io.NewSectionReader(bytes.NewReader(body), 0, int64(len(body))), body}
+	video, err := videoFromPart(source, layout.Videos[0], false)
+	require.NoError(t, err)
+	parsed, err := parseStreamedVideo(video, nil)
+	require.NoError(t, err)
+	payload, err := io.ReadAll(parsed.stream)
+	require.NoError(t, err)
+	assert.Equal(t, "video/mp4", parsed.mime)
+	assert.Equal(t, padding+"/B", string(payload))
+	result, err := Rewrite(t.Context(), RewriteInput{
+		Body: body, Layout: layout, Frames: []FrameSet{frameSet(1, frame(0, jpegBytes("A")))},
+	})
+	require.NoError(t, err)
+	assert.True(t, strings.HasSuffix(string(result.Body), `, {"type":"text","text":"after"}]}],"stream":false}`))
+	for _, invalid := range []string{`\u00zz`, `\!`, "\x01"} {
+		_, err := ScanChatRequest([]byte(start + padding + invalid + end))
+		require.Error(t, err)
 	}
 }
 
@@ -306,6 +338,66 @@ func TestRewriteBudgets(t *testing.T) {
 		require.Error(t, rewriteErr)
 		assert.Equal(t, CodeRewriteFailed, CodeOf(rewriteErr))
 	})
+
+	t.Run("exact byte limits include padding and markers", func(t *testing.T) {
+		input := base
+		first, err := Rewrite(t.Context(), input)
+		require.NoError(t, err)
+		input.Limits.MaxRewrittenBodyBytes = int64(len(first.Body))
+		input.Limits.MaxOutputImageBytes = int64(2 * len(jpegBytes("A")))
+		result, err := Rewrite(t.Context(), input)
+		require.NoError(t, err)
+		assert.Equal(t, input.Limits.MaxRewrittenBodyBytes, result.RewrittenBodyBytes)
+		input.Limits.MaxRewrittenBodyBytes--
+		_, err = Rewrite(t.Context(), input)
+		assert.Equal(t, CodeOutputTooLarge, CodeOf(err))
+	})
+}
+
+func TestRewriteSharedExportPreservesMarkersAndBudgets(t *testing.T) {
+	body := []byte(videoBody("kimi-k3", 0, "data:video/mp4;base64,V1", "data:video/mp4;base64,V2"))
+	layout, err := ScanChatRequest(body)
+	require.NoError(t, err)
+	payload := bytes.Repeat(jpegBytes("A"), 32768)
+	path := filepath.Join(t.TempDir(), "shared.jpg")
+	require.NoError(t, os.WriteFile(path, payload, 0600))
+	shared := &ExportedFrame{Path: path, Bytes: int64(len(payload))}
+	for _, timestamps := range []bool{true, false} {
+		input := RewriteInput{
+			Body: body, Layout: layout, IncludeTimestamps: timestamps,
+			Frames: []FrameSet{frameSet(1, frame(0, payload)), frameSet(2, frame(500, payload))},
+		}
+		want, err := Rewrite(t.Context(), input)
+		require.NoError(t, err)
+		input.Limits = RewriteLimits{MaxImagesPerRequest: 2, MaxOutputImageBytes: 2 * shared.Bytes, MaxRewrittenBodyBytes: int64(len(want.Body))}
+		input.Frames = []FrameSet{frameSet(1, Frame{exported: shared}), frameSet(2, Frame{Timestamp: 500 * time.Millisecond, exported: shared})}
+		got, err := Rewrite(t.Context(), input)
+		require.NoError(t, err)
+		assert.True(t, bytes.Equal(want.Body, got.Body))
+		assert.Equal(t, 2*shared.Bytes, got.OutputImageBytes)
+		assert.Equal(t, 2, got.ExtractedFrames)
+		input.Limits.MaxOutputImageBytes--
+		_, err = Rewrite(t.Context(), input)
+		assert.Equal(t, CodeOutputTooLarge, CodeOf(err))
+	}
+}
+
+func TestRewriteRejectsChangedFrameSize(t *testing.T) {
+	body := []byte(textAndVideoBody)
+	layout, err := ScanChatRequest(body)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "frame.jpg")
+	data := bytes.Repeat(jpegBytes("A"), 32768)
+	require.NoError(t, os.WriteFile(path, data, 0600))
+	for _, size := range []int{len(data) - 1, len(data) + 1} {
+		exported := &ExportedFrame{Path: path, Bytes: int64(size)}
+		result, err := Rewrite(t.Context(), RewriteInput{
+			Body: body, Layout: layout, Frames: []FrameSet{frameSet(1, Frame{exported: exported})},
+		})
+		require.Error(t, err)
+		assert.Equal(t, CodeStorageFailed, CodeOf(err))
+		assert.Nil(t, result)
+	}
 }
 
 func TestRewriteRejectsIncompleteFrameSets(t *testing.T) {

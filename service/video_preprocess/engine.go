@@ -2,6 +2,9 @@ package video_preprocess
 
 import (
 	"context"
+	"encoding/base64"
+	"image"
+	"io"
 	"os"
 )
 
@@ -39,14 +42,36 @@ func (e *MediaEngine) ExportUniform(ctx context.Context, kept *ProcessVideoResul
 	return exportKept(ctx, kept, frames)
 }
 
-// readFrameJPEG loads one exported frame's bytes. The frame was written by the
-// engine itself, so the path is engine-owned, never client-controlled.
-func readFrameJPEG(path string) ([]byte, error) {
-	data, err := os.ReadFile(path)
+// Complete chunks must end on a Base64 triplet so only the last gets padding.
+const jpegChunkBytes = 96 << 10
+
+// Encode directly into the pre-sized body. Read one extra byte on the last
+// chunk to reject files that changed size after the image budget was checked.
+func appendFrameJPEG(ctx context.Context, dst []byte, frame *ExportedFrame, scratch []byte) ([]byte, error) {
+	file, err := os.Open(frame.Path)
 	if err != nil {
-		return nil, wrapError(CodeStorageFailed, "failed to read an exported frame", err)
+		return nil, wrapError(CodeStorageFailed, "failed to open an exported frame", err)
 	}
-	return data, nil
+	defer file.Close()
+	for remaining := frame.Bytes; remaining > 0; {
+		size := min(remaining, jpegChunkBytes)
+		readSize := size
+		var wantErr error
+		if size == remaining {
+			readSize++
+			wantErr = io.ErrUnexpectedEOF
+		}
+		n, err := io.ReadFull(file, scratch[:readSize])
+		if err != wantErr || int64(n) != size {
+			return nil, newError(CodeStorageFailed, "failed to read a complete exported frame")
+		}
+		if err := timeoutOrCancel(ctx); err != nil {
+			return nil, err
+		}
+		dst = base64.StdEncoding.AppendEncode(dst, scratch[:n])
+		remaining -= size
+	}
+	return dst, nil
 }
 
 // exportKept runs the timestamp generation and FFmpeg export for a video that
@@ -61,12 +86,11 @@ func exportKept(ctx context.Context, kept *ProcessVideoResult, frames int) error
 	}
 	limits := kept.limits.withDefaults()
 
-	videoPath := kept.workspace.path("video.bin")
 	timestamps, err := generateUniformTimestamps(kept.Metadata.DurationSeconds, frames, 1)
 	if err != nil {
 		return err
 	}
-	if err := exportJobWithTimestamps(ctx, limits, videoPath, timestamps, kept.workspace.dir, kept.Metadata.RotationDegrees, kept); err != nil {
+	if err := exportJobWithTimestamps(ctx, limits, timestamps, kept, new(image.RGBA)); err != nil {
 		return err
 	}
 	return nil

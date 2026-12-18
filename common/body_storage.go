@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,7 +46,8 @@ var ErrStorageClosed = fmt.Errorf("body storage is closed")
 // memoryStorage 内存存储实现
 type memoryStorage struct {
 	data    []byte
-	reader  *bytes.Reader
+	reader  io.ReadSeeker
+	blocks  bodyBlocks
 	size    int64
 	closed  int32
 	mu      sync.Mutex
@@ -98,7 +101,7 @@ func (m *memoryStorage) Close() error {
 		} else {
 			DecrementMemoryBuffers(m.size)
 		}
-		m.data, m.reader = nil, nil
+		m.data, m.reader, m.blocks = nil, nil, nil
 	}
 	return nil
 }
@@ -112,6 +115,21 @@ func (m *memoryStorage) Bytes() ([]byte, error) {
 	if m.disk != nil {
 		return m.disk.Bytes()
 	}
+	if m.blocks != nil {
+		// Contiguous access is lazy. Keep the primary cursor and any
+		// previously opened readers independent across materialization.
+		position, err := m.reader.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return nil, err
+		}
+		m.data = make([]byte, m.size)
+		for _, block := range m.blocks {
+			copy(m.data[block.start:], block.data)
+		}
+		m.blocks = nil
+		m.reader = bytes.NewReader(m.data)
+		_, _ = m.reader.Seek(position, io.SeekStart)
+	}
 	return m.data, nil
 }
 
@@ -123,6 +141,9 @@ func (m *memoryStorage) NewReader() (io.ReadCloser, error) {
 	}
 	if m.disk != nil {
 		return m.disk.NewReader()
+	}
+	if m.blocks != nil {
+		return blockReader{io.NewSectionReader(m.blocks, 0, m.size)}, nil
 	}
 	// A fresh bytes.Reader over the shared immutable backing array: an
 	// independent cursor at zero copy cost. NopCloser keeps Close a no-op, so
@@ -140,6 +161,27 @@ func (m *memoryStorage) IsDisk() bool {
 	return m.disk != nil
 }
 
+// A cache janitor may have unlinked the original name while the descriptor
+// is still open. Never follow a replacement symlink or remove another file.
+func sameBodyFile(path string, opened os.FileInfo) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular() && os.SameFile(opened, info)
+}
+
+// Both spill paths transfer cleanup ownership only after the new file is ready.
+func (d *diskStorage) commitSpill(opened os.FileInfo, file *os.File, path string, onClose func()) {
+	if sameBodyFile(d.filePath, opened) {
+		_ = os.Remove(d.filePath)
+	}
+	if d.file != file {
+		_ = d.file.Close()
+	}
+	if d.onClose != nil {
+		d.onClose()
+	}
+	d.file, d.filePath, d.onClose = file, path, onClose
+}
+
 // SpillBodyStorage moves a request to a private file without
 // replacing its handle or changing its seek position. Failure leaves it intact.
 // onClose transfers only on success and runs after the backing file is removed.
@@ -152,6 +194,31 @@ func SpillBodyStorage(ctx context.Context, storage BodyStorage, directory string
 		defer disk.mu.Unlock()
 		if atomic.LoadInt32(&disk.closed) == 1 {
 			return ErrStorageClosed
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		opened, err := disk.file.Stat()
+		if err != nil {
+			return err
+		}
+		// Hard-link private regular files on the same filesystem. Verify
+		// the new name before unlinking the old one, keeping the original
+		// descriptor and cursor. Other filesystems use the copy below.
+		dir, dirErr := os.Lstat(directory)
+		private := dirErr == nil && dir.IsDir() && dir.Mode().Perm()&0o077 == 0
+		canLink := private && opened.Mode() == 0o600 && opened.Size() == disk.size && sameBodyFile(disk.filePath, opened)
+		target := filepath.Join(directory, "body-"+filepath.Base(disk.filePath))
+		if canLink && os.Link(disk.filePath, target) == nil {
+			if err := ctx.Err(); err != nil {
+				_ = os.Remove(target)
+				return err
+			}
+			if sameBodyFile(target, opened) {
+				disk.commitSpill(opened, disk.file, target, onClose)
+				return nil
+			}
+			_ = os.Remove(target)
 		}
 		file, err := os.CreateTemp(directory, "body-")
 		if err != nil {
@@ -186,12 +253,7 @@ func SpillBodyStorage(ctx context.Context, storage BodyStorage, directory string
 		if _, err := file.Seek(position, io.SeekStart); err != nil {
 			return err
 		}
-		_ = disk.file.Close()
-		_ = os.Remove(disk.filePath)
-		if disk.onClose != nil {
-			disk.onClose()
-		}
-		disk.file, disk.filePath, disk.onClose = file, file.Name(), onClose
+		disk.commitSpill(opened, file, file.Name(), onClose)
 		committed = true
 		return nil
 	}
@@ -218,15 +280,21 @@ func SpillBodyStorage(ctx context.Context, storage BodyStorage, directory string
 			_ = os.Remove(file.Name())
 		}
 	}()
-	for offset := 0; offset < len(m.data); {
-		if err := ctx.Err(); err != nil {
-			return err
+	blocks := m.blocks
+	if blocks == nil {
+		blocks = bodyBlocks{{data: m.data}}
+	}
+	for _, block := range blocks {
+		for data := block.data; len(data) > 0; {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(256*1024, len(data))
+			if _, err := file.Write(data[:n]); err != nil {
+				return err
+			}
+			data = data[n:]
 		}
-		end := min(offset+256*1024, len(m.data))
-		if _, err := file.Write(m.data[offset:end]); err != nil {
-			return err
-		}
-		offset = end
 	}
 	position, err := m.reader.Seek(0, io.SeekCurrent)
 	if err != nil {
@@ -236,7 +304,7 @@ func SpillBodyStorage(ctx context.Context, storage BodyStorage, directory string
 		return err
 	}
 	m.disk = &diskStorage{file: file, filePath: file.Name(), size: m.size}
-	m.data, m.reader = nil, nil
+	m.data, m.reader, m.blocks = nil, nil, nil
 	m.onClose = onClose
 	DecrementMemoryBuffers(m.size)
 	IncrementDiskFiles(m.size)
@@ -254,19 +322,24 @@ type diskStorage struct {
 	onClose  func()
 }
 
-func newDiskStorage(data []byte, cachePath string) (*diskStorage, error) {
+func newDiskStorage(blocks bodyBlocks) (*diskStorage, error) {
 	// 使用统一的缓存目录管理
 	filePath, file, err := CreateDiskCacheFile(DiskCacheTypeBody)
 	if err != nil {
 		return nil, err
 	}
 
-	// 写入数据
-	n, err := file.Write(data)
-	if err != nil {
-		file.Close()
-		os.Remove(filePath)
-		return nil, fmt.Errorf("failed to write to temp file: %w", err)
+	// Write the existing blocks directly. Until the whole file is ready
+	// they remain available for replay if the disk cache fails.
+	var size int64
+	for _, block := range blocks {
+		n, err := file.Write(block.data)
+		if err != nil {
+			file.Close()
+			os.Remove(filePath)
+			return nil, fmt.Errorf("failed to write to temp file: %w", err)
+		}
+		size += int64(n)
 	}
 
 	// 重置文件指针
@@ -276,7 +349,6 @@ func newDiskStorage(data []byte, cachePath string) (*diskStorage, error) {
 		return nil, fmt.Errorf("failed to seek temp file: %w", err)
 	}
 
-	size := int64(n)
 	IncrementDiskFiles(size)
 
 	return &diskStorage{
@@ -286,7 +358,7 @@ func newDiskStorage(data []byte, cachePath string) (*diskStorage, error) {
 	}, nil
 }
 
-func newDiskStorageFromReader(reader io.Reader, maxBytes int64, cachePath string) (*diskStorage, error) {
+func newDiskStorageFromReader(reader *io.LimitedReader) (*diskStorage, error) {
 	// 使用统一的缓存目录管理
 	filePath, file, err := CreateDiskCacheFile(DiskCacheTypeBody)
 	if err != nil {
@@ -294,14 +366,14 @@ func newDiskStorageFromReader(reader io.Reader, maxBytes int64, cachePath string
 	}
 
 	// 从 reader 读取并写入文件
-	written, err := io.Copy(file, io.LimitReader(reader, maxBytes+1))
+	written, err := io.Copy(file, reader)
 	if err != nil {
 		file.Close()
 		os.Remove(filePath)
 		return nil, fmt.Errorf("failed to write to temp file: %w", err)
 	}
 
-	if written > maxBytes {
+	if reader.N == 0 {
 		file.Close()
 		os.Remove(filePath)
 		return nil, ErrRequestBodyTooLarge
@@ -345,8 +417,11 @@ func (d *diskStorage) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if atomic.CompareAndSwapInt32(&d.closed, 0, 1) {
-		d.file.Close()
-		os.Remove(d.filePath)
+		opened, err := d.file.Stat()
+		_ = d.file.Close()
+		if err == nil && sameBodyFile(d.filePath, opened) {
+			_ = os.Remove(d.filePath)
+		}
 		DecrementDiskFiles(d.size)
 		if d.onClose != nil {
 			d.onClose()
@@ -404,6 +479,12 @@ func (d *diskStorage) NewReader() (io.ReadCloser, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to open body cache file for replay: %w", err)
 	}
+	opened, sourceErr := d.file.Stat()
+	replay, replayErr := file.Stat()
+	if sourceErr != nil || replayErr != nil || !os.SameFile(opened, replay) || replay.Size() != d.size {
+		_ = file.Close()
+		return nil, fmt.Errorf("body cache file changed before replay")
+	}
 	return file, nil
 }
 
@@ -417,35 +498,36 @@ func (d *diskStorage) IsDisk() bool {
 
 // CreateBodyStorage 根据数据大小创建合适的存储
 func CreateBodyStorage(data []byte) (BodyStorage, error) {
-	size := int64(len(data))
-	threshold := GetDiskCacheThresholdBytes()
-
-	// 检查是否应该使用磁盘缓存
-	if IsDiskCacheEnabled() &&
-		size >= threshold &&
-		IsDiskCacheAvailable(size) {
-		storage, err := newDiskStorage(data, GetDiskCachePath())
-		if err != nil {
-			// 如果磁盘存储失败，回退到内存存储
-			SysError(fmt.Sprintf("failed to create disk storage, falling back to memory: %v", err))
-			return newMemoryStorage(data), nil
-		}
+	if storage := cacheBodyOnDisk(int64(len(data)), bodyBlocks{{data: data}}); storage != nil {
 		return storage, nil
 	}
-
 	return newMemoryStorage(data), nil
+}
+
+// Buffered requests can safely fall back to memory on a failed cache write.
+// Check the actual size, including for decompressed and chunked requests.
+func cacheBodyOnDisk(size int64, blocks bodyBlocks) *diskStorage {
+	if !ShouldUseDiskCache(size) {
+		return nil
+	}
+	storage, err := newDiskStorage(blocks)
+	if err != nil {
+		SysError(fmt.Sprintf("failed to create disk storage, falling back to memory: %v", err))
+		return nil
+	}
+	return storage
 }
 
 // CreateBodyStorageFromReader 从 Reader 创建存储（用于大请求的流式处理）
 func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes int64) (BodyStorage, error) {
-	threshold := GetDiskCacheThresholdBytes()
+	limited := &io.LimitedReader{R: reader, N: maxBytes + 1}
+	if limited.N <= 0 {
+		return nil, ErrRequestBodyTooLarge
+	}
 
 	// 如果启用了磁盘缓存且内容长度超过阈值，直接使用磁盘存储
-	if IsDiskCacheEnabled() &&
-		contentLength > 0 &&
-		contentLength >= threshold &&
-		IsDiskCacheAvailable(contentLength) {
-		storage, err := newDiskStorageFromReader(reader, maxBytes, GetDiskCachePath())
+	if contentLength > 0 && ShouldUseDiskCache(contentLength) {
+		storage, err := newDiskStorageFromReader(limited)
 		if err != nil {
 			if IsRequestBodyTooLargeError(err) {
 				return nil, err
@@ -458,16 +540,9 @@ func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes
 		return storage, nil
 	}
 
-	// 使用内存读取
-	data, err := io.ReadAll(io.LimitReader(reader, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, ErrRequestBodyTooLarge
-	}
-
-	storage, err := CreateBodyStorage(data)
+	// Unknown and small requests start in bounded blocks. Their actual
+	// size can cross the cache threshold while the body is still arriving.
+	storage, err := readBlockStorage(limited)
 	if err != nil {
 		return nil, err
 	}
@@ -478,6 +553,158 @@ func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes
 		IncrementDiskCacheHits()
 	}
 	return storage, nil
+}
+
+type bodyBlock struct {
+	start int64
+	data  []byte
+}
+
+// bodyBlocks is immutable after ingestion. Independent section readers
+// support both full replay and direct range reads of large media fields.
+type bodyBlocks []bodyBlock
+
+type blockReader struct{ *io.SectionReader }
+
+func (blockReader) Close() error { return nil }
+
+func (blocks bodyBlocks) ReadAt(dst []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("negative body offset")
+	}
+	i := sort.Search(len(blocks), func(i int) bool {
+		return blocks[i].start+int64(len(blocks[i].data)) > off
+	})
+	n := 0
+	for ; i < len(blocks) && n < len(dst); i++ {
+		block := blocks[i]
+		copied := copy(dst[n:], block.data[off-block.start:])
+		off += int64(copied)
+		n += copied
+	}
+	if n < len(dst) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func readBlockStorage(src *io.LimitedReader) (BodyStorage, error) {
+	var blocks bodyBlocks
+	var size int64
+	var disk *diskStorage
+	var scratch []byte
+	cache := GetDiskCacheConfig()
+	tryDisk := cache.Enabled
+	threshold := int64(cache.ThresholdMB) << 20
+	defer func() {
+		// Keep ownership here until a complete body is handed off.
+		if disk != nil {
+			_ = disk.Close()
+		}
+	}()
+	for {
+		// A chunked upload may be a small text request. Start at the same
+		// size as io.ReadAll. Once cached, reuse one upload buffer.
+		var block []byte
+		if disk == nil {
+			block = make([]byte, min(max(512, size), 256<<10, src.N))
+		} else {
+			block = scratch[:min(int64(len(scratch)), src.N)]
+		}
+		filled := 0
+		var err error
+		for filled < len(block) && err == nil {
+			var n int
+			n, err = src.Read(block[filled:])
+			filled += n
+		}
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		if src.N == 0 {
+			return nil, ErrRequestBodyTooLarge
+		}
+		if size == 0 && err == io.EOF {
+			return CreateBodyStorage(block[:filled])
+		}
+		if filled > 0 && disk != nil {
+			if disk.appendUpload(block[:filled]) {
+				size += int64(filled)
+				filled = 0
+			} else {
+				// Only the successfully committed prefix belongs to disk.
+				// Recover it before keeping this entire block, including
+				// any bytes from a partial write, exactly once in memory.
+				prefix, readErr := disk.Bytes()
+				if readErr != nil {
+					return nil, fmt.Errorf("restore body cache prefix: %w", readErr)
+				}
+				_ = disk.Close()
+				disk = nil
+				blocks = bodyBlocks{{data: prefix}}
+			}
+		}
+		if filled > 0 {
+			blocks = append(blocks, bodyBlock{start: size, data: block[:filled]})
+			size += int64(filled)
+		}
+		if err == io.EOF {
+			break
+		}
+		if tryDisk && size >= threshold {
+			// Try once. If the cache cannot accept the prefix, retain
+			// the original blocks for the remainder of this upload.
+			tryDisk = false
+			if disk = cacheBodyOnDisk(size, blocks); disk != nil {
+				blocks = nil
+				scratch = block
+				if len(scratch) < 256<<10 {
+					scratch = make([]byte, min(256<<10, src.N))
+				}
+			}
+		}
+	}
+	if disk != nil {
+		// A cache cleanup can unlink the name during a stalled upload.
+		// Restore from the original descriptor so replay never needs the
+		// missing or replaced path.
+		opened, err := disk.file.Stat()
+		if err != nil || opened.Size() != size || !sameBodyFile(disk.filePath, opened) {
+			data, err := disk.Bytes()
+			if err != nil {
+				return nil, fmt.Errorf("restore body cache after upload: %w", err)
+			}
+			return newMemoryStorage(data), nil
+		}
+		complete := disk
+		disk = nil
+		return complete, nil
+	}
+	if tryDisk {
+		if storage := cacheBodyOnDisk(size, blocks); storage != nil {
+			return storage, nil
+		}
+	}
+	if len(blocks) == 1 {
+		return newMemoryStorage(blocks[0].data), nil
+	}
+	IncrementMemoryBuffers(size)
+	return &memoryStorage{size: size, blocks: blocks, reader: io.NewSectionReader(blocks, 0, size)}, nil
+}
+
+// appendUpload extends a private, still unpublished cache file. WriteAt
+// leaves its replay cursor at zero and avoids counting a failed write.
+func (d *diskStorage) appendUpload(data []byte) bool {
+	if !IsDiskCacheAvailable(int64(len(data))) {
+		return false
+	}
+	if _, err := d.file.WriteAt(data, d.size); err != nil {
+		SysError(fmt.Sprintf("failed to extend disk storage, falling back to memory: %v", err))
+		return false
+	}
+	d.size += int64(len(data))
+	atomic.AddInt64(&diskCacheStats.CurrentDiskUsageBytes, int64(len(data)))
+	return true
 }
 
 type replayableBodyReader struct {

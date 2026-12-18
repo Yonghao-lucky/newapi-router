@@ -1,6 +1,7 @@
 package video_preprocess
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,18 +15,18 @@ import (
 // Inspect only message content, never tools, metadata or arbitrary nested JSON.
 // Keep byte ranges from the streaming scan so queued requests retain neither
 // media nor signed URLs, even when a MIME discriminator follows the payload.
-type nativeScanner struct {
+type requestScanner struct {
 	decoder   *common.JSONTokenDecoder
 	layout    *RequestLayout
 	maxVideos int
 }
 
-func scanNativeRequest(storage common.BodyStorage, format types.RelayFormat, cfg EngineConfig) (*RequestLayout, string, error) {
+func scanVideoRequest(ctx context.Context, reader io.Reader, size int, format types.RelayFormat, cfg EngineConfig) (*RequestLayout, string, error) {
 	var messages, parts string
 	switch format {
 	case types.RelayFormatOpenAIResponses:
 		messages, parts = "input", "content"
-	case types.RelayFormatClaude:
+	case types.RelayFormatClaude, types.RelayFormatOpenAI:
 		messages, parts = "messages", "content"
 	case types.RelayFormatGemini:
 		messages, parts = "contents", "parts"
@@ -33,15 +34,10 @@ func scanNativeRequest(storage common.BodyStorage, format types.RelayFormat, cfg
 		return nil, "", errors.New("unknown video request format")
 	}
 
-	reader, err := storage.NewReader()
-	if err != nil {
-		return nil, "", err
-	}
-	defer reader.Close()
-	d := common.NewJSONTokenDecoder(reader)
-	s := nativeScanner{
+	d := common.NewJSONTokenDecoderWithContext(ctx, reader)
+	s := requestScanner{
 		decoder: d, maxVideos: cfg.MaxVideosPerRequest,
-		layout: &RequestLayout{bodyBytes: int(storage.Size()), format: format},
+		layout: &RequestLayout{bodyBytes: size, format: format},
 	}
 	if token, err := d.StructuralToken(); err != nil || token != json.Delim('{') {
 		return nil, "", errors.New("expected a request object")
@@ -54,8 +50,14 @@ func scanNativeRequest(storage common.BodyStorage, format types.RelayFormat, cfg
 			return nil, "", err
 		}
 		switch {
-		case key == "model" && format != types.RelayFormatGemini:
-			token, err := d.Token()
+		case key == "model" && (format == types.RelayFormatClaude || format == types.RelayFormatOpenAIResponses):
+			// Even a fully escaped model fits in six raw bytes per
+			// decoded byte. The extra byte rules out prefix matches.
+			maxName := 0
+			for _, target := range cfg.TargetModels {
+				maxName = max(maxName, len(target))
+			}
+			token, err := d.TokenPrefix(6*maxName + 1)
 			name, ok := token.(string)
 			if err != nil || !ok || name == "" || model != "" {
 				return nil, "", errors.New("expected a single model name")
@@ -84,7 +86,7 @@ func scanNativeRequest(storage common.BodyStorage, format types.RelayFormat, cfg
 	return s.layout, model, nil
 }
 
-func (s *nativeScanner) scanMessages(parts string) error {
+func (s *requestScanner) scanMessages(parts string) error {
 	d := s.decoder
 	token, err := d.StructuralToken()
 	if err != nil {
@@ -129,7 +131,7 @@ func (s *nativeScanner) scanMessages(parts string) error {
 	return err
 }
 
-func (s *nativeScanner) scanParts(messageIndex int) error {
+func (s *requestScanner) scanParts(messageIndex int) error {
 	d := s.decoder
 	token, err := d.StructuralToken()
 	if err != nil {
@@ -147,7 +149,7 @@ func (s *nativeScanner) scanParts(messageIndex int) error {
 		}
 		start := int(d.InputOffset()) - 1
 		fields := mediaFields{}
-		if err := fields.read(d, ""); err != nil {
+		if err := fields.read(d, "", s.layout.format); err != nil {
 			return err
 		}
 		payload, mime, image := fields.media(s.layout.format)
@@ -168,27 +170,34 @@ func (s *nativeScanner) scanParts(messageIndex int) error {
 			continue
 		}
 		length := int(d.InputOffset()) - start
+		field := fields[payload]
 		s.layout.Videos = append(s.layout.Videos, VideoPart{
-			Index:        len(s.layout.Videos) + 1,
-			MessageIndex: messageIndex,
-			PartIndex:    i,
-			offset:       start,
-			length:       length,
-			URLBytes:     int64(length),
-			payloadPath:  payload,
-			inlineMIME:   mime,
-			dataURL:      strings.HasPrefix(fields[payload], "data:"),
+			Index:         len(s.layout.Videos) + 1,
+			MessageIndex:  messageIndex,
+			PartIndex:     i,
+			offset:        start,
+			length:        length,
+			URLBytes:      field.size,
+			payloadOffset: field.offset,
+			inlineMIME:    mime,
+			dataURL:       strings.HasPrefix(field.prefix, "data:"),
 		})
 	}
 	_, err = d.StructuralToken()
 	return err
 }
 
-// mediaFields holds short discriminators and bounded payload prefixes only
-// for the lifetime of a single part. Keys are literal paths into that part.
-type mediaFields map[string]string
+// A mediaField holds a bounded prefix and the location of the full string
+// for the lifetime of a single part.
+type mediaField struct {
+	prefix string
+	offset int
+	size   int64
+}
 
-func (f mediaFields) read(d *common.JSONTokenDecoder, parent string) error {
+type mediaFields map[string]mediaField
+
+func (f mediaFields) read(d *common.JSONTokenDecoder, parent string, format types.RelayFormat) error {
 	var sourceSeen, mimeSeen, uriSeen bool
 	for d.More() {
 		key, err := d.TokenPrefix(128)
@@ -198,6 +207,13 @@ func (f mediaFields) read(d *common.JSONTokenDecoder, parent string) error {
 		name, ok := key.(string)
 		if !ok {
 			return errors.New("invalid media field name")
+		}
+		field := parent + name
+		if format == types.RelayFormatOpenAI && field != "type" && field != "video_url" && field != "video_url.url" {
+			if err := d.Skip(); err != nil {
+				return err
+			}
+			continue
 		}
 		switch name {
 		case "inlineData", "inline_data", "fileData", "file_data":
@@ -222,7 +238,6 @@ func (f mediaFields) read(d *common.JSONTokenDecoder, parent string) error {
 			}
 			continue
 		}
-		field := parent + name
 		if _, duplicate := f[field]; duplicate {
 			return errors.New("ambiguous media field")
 		}
@@ -230,9 +245,15 @@ func (f mediaFields) read(d *common.JSONTokenDecoder, parent string) error {
 		if err != nil {
 			return err
 		}
-		f[field], _ = value.(string)
+		var entry mediaField
+		if prefix, ok := value.(string); ok {
+			entry.prefix = prefix
+			entry.offset = int(d.StringOffset())
+			entry.size = d.InputOffset() - d.StringOffset() - 2
+		}
+		f[field] = entry
 		if value == json.Delim('{') && parent == "" {
-			if err := f.read(d, field+"."); err != nil {
+			if err := f.read(d, field+".", format); err != nil {
 				return err
 			}
 		} else if _, nested := value.(json.Delim); nested {
@@ -246,16 +267,16 @@ func (f mediaFields) read(d *common.JSONTokenDecoder, parent string) error {
 // media returns the field to replace, the MIME for raw Base64 (empty for
 // URLs), and whether the part is an existing image.
 func (f mediaFields) media(format types.RelayFormat) (string, string, bool) {
-	kind := f["type"]
+	kind := f["type"].prefix
 	switch format {
 	case types.RelayFormatGemini:
 		for _, source := range []string{"inlineData", "inline_data", "fileData", "file_data"} {
 			if _, ok := f[source]; !ok {
 				continue
 			}
-			mime := strings.ToLower(strings.TrimSpace(f[source+".mimeType"]))
+			mime := strings.ToLower(strings.TrimSpace(f[source+".mimeType"].prefix))
 			if mime == "" {
-				mime = strings.ToLower(strings.TrimSpace(f[source+".mime_type"]))
+				mime = strings.ToLower(strings.TrimSpace(f[source+".mime_type"].prefix))
 			}
 			if strings.HasPrefix(mime, "image/") {
 				return "", "", true
@@ -270,50 +291,53 @@ func (f mediaFields) media(format types.RelayFormat) (string, string, bool) {
 			if _, ok := f[uri]; !ok {
 				uri = source + ".file_uri"
 			}
-			if strings.HasPrefix(mime, "video/") || (mime == "" && videoReferenceMIME(f[uri]) != "") {
+			if strings.HasPrefix(mime, "video/") || (mime == "" && videoReferenceMIME(f[uri].prefix) != "") {
 				return uri, "", false
 			}
 		}
 		return "", "", false
 	case types.RelayFormatClaude:
-		mime := strings.ToLower(strings.TrimSpace(f["source.media_type"]))
+		mime := strings.ToLower(strings.TrimSpace(f["source.media_type"].prefix))
 		videoSource := strings.HasPrefix(mime, "video/")
 		if kind == "document" && mime == "" {
-			videoSource = videoReferenceMIME(f["source.url"]) != ""
+			videoSource = videoReferenceMIME(f["source.url"].prefix) != ""
 		}
 		if kind == "video" || ((kind == "document" || kind == "image") && videoSource) {
-			if f["source.type"] == "url" || (f["source.type"] == "" && f["source.url"] != "") {
+			if f["source.type"].prefix == "url" || (f["source.type"].prefix == "" && f["source.url"].prefix != "") {
 				return "source.url", "", false
 			}
 			return "source.data", mime, false
 		}
 	case types.RelayFormatOpenAIResponses:
 		if kind == "input_file" {
-			if strings.HasPrefix(strings.ToLower(f["file_data"]), "data:video/") {
+			if strings.HasPrefix(strings.ToLower(f["file_data"].prefix), "data:video/") {
 				return "file_data", "", false
 			}
 			url := "file_url"
 			if _, ok := f["file_url.url"]; ok {
 				url = "file_url.url"
 			}
-			mime := strings.ToLower(strings.TrimSpace(f["mime_type"]))
-			if f[url] != "" && (strings.HasPrefix(mime, "video/") || videoReferenceMIME(f[url]) != "") {
+			mime := strings.ToLower(strings.TrimSpace(f["mime_type"].prefix))
+			if f[url].prefix != "" && (strings.HasPrefix(mime, "video/") || videoReferenceMIME(f[url].prefix) != "") {
 				return url, "", false
 			}
 			if mime == "" {
-				mime = videoReferenceMIME(f["filename"])
+				mime = videoReferenceMIME(f["filename"].prefix)
 			}
-			if f["file_data"] != "" && strings.HasPrefix(mime, "video/") {
+			if f["file_data"].prefix != "" && strings.HasPrefix(mime, "video/") {
 				return "file_data", mime, false
 			}
 		}
 	}
 	switch kind {
 	case "input_video", contentTypeVideoURL:
+		if format == types.RelayFormatOpenAI && kind != contentTypeVideoURL {
+			return "", "", false
+		}
 		if _, ok := f["video_url.url"]; ok {
 			return "video_url.url", "", false
 		}
-		if _, ok := f["video_url"]; ok {
+		if _, ok := f["video_url"]; ok || format == types.RelayFormatOpenAI {
 			return "video_url", "", false
 		}
 		return "url", "", false

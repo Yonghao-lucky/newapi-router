@@ -1,7 +1,9 @@
 package video_preprocess
 
 import (
+	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -94,28 +96,48 @@ func (w *workspace) remove(name string) error {
 	return err
 }
 
-// bytesOnDisk reports the current size of the workspace's files by walking its
-// directory. A workspace deleted concurrently reports zero; read errors on
-// individual entries are skipped, because the gauge is advisory and a missing
-// file no longer occupies space.
-func (w *workspace) bytesOnDisk() int64 {
-	if w == nil {
-		return 0
+// A concurrent cleanup can remove a workspace between listing and opening.
+// Other read failures must not allow a reservation against unknown usage.
+func (w *workspace) bytesOnDisk(ctx context.Context, limit int64) (int64, error) {
+	if err := timeoutOrCancel(ctx); err != nil {
+		return 0, err
 	}
-	var total int64
-	entries, err := os.ReadDir(w.dir)
+	dir, err := os.OpenFile(w.dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
 	if err != nil {
-		return 0
+		return 0, wrapError(CodeStorageFailed, "temporary storage unavailable", err)
 	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
+	defer dir.Close()
+	var total int64
+	for {
+		// Readdir retrieves file sizes without sorting or materializing a
+		// second set of directory entries. Keep each batch bounded.
+		files, err := dir.Readdir(64)
+		for _, file := range files {
+			if file.IsDir() {
+				continue
+			}
+			size := file.Size()
+			if size < 0 || size > limit-total {
+				return limit, newError(CodeStorageExhausted, "temporary storage reservation exceeds its limit")
+			}
+			total += size
 		}
-		if info, err := entry.Info(); err == nil {
-			total += info.Size()
+		if err == io.EOF {
+			return total, nil
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, nil
+		}
+		if err != nil {
+			return total, wrapError(CodeStorageFailed, "temporary storage unavailable", err)
+		}
+		if err := timeoutOrCancel(ctx); err != nil {
+			return total, err
 		}
 	}
-	return total
 }
 
 // Cleanup removes the workspace and everything inside it. It is idempotent and
@@ -130,13 +152,15 @@ func (w *workspace) Cleanup() error {
 	if w.closed {
 		return nil
 	}
-	if err := os.RemoveAll(w.dir); err != nil {
+	err := os.RemoveAll(w.dir)
+	if w.lock != nil {
+		_ = w.lock.Close()
+		w.lock = nil
+	}
+	if err != nil {
 		return wrapError(CodeStorageFailed, "failed to remove the video preprocessing workspace", err)
 	}
 	w.closed = true
-	if w.lock != nil {
-		_ = w.lock.Close()
-	}
 	return nil
 }
 
@@ -153,19 +177,21 @@ func CleanupStale(root string, ttl time.Duration) error {
 	if ttl <= 0 {
 		return invalidConfig("stale file ttl must be positive")
 	}
-	entries, err := os.ReadDir(root)
+	rootDir, err := os.Open(root)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
+	defer rootDir.Close()
+	entries, err := rootDir.ReadDir(maxStaleScanEntries)
+	if err != nil && err != io.EOF {
+		return err
+	}
 
 	cutoff := time.Now().Add(-ttl)
-	for i, entry := range entries {
-		if i >= maxStaleScanEntries {
-			break
-		}
+	for _, entry := range entries {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), workspacePrefix) {
 			continue
 		}

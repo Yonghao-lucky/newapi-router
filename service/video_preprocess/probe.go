@@ -67,6 +67,7 @@ func probeVideo(ctx context.Context, ffprobePath, path string, limits MediaLimit
 	if err := cmd.Start(); err != nil {
 		return nil, mediaCommandError(CodeProbeFailed, err, "")
 	}
+	defer reapMediaCommand(cmd)
 	if limits.probeChanged != nil {
 		limits.probeChanged(1)
 		defer limits.probeChanged(-1)
@@ -88,6 +89,15 @@ func probeVideo(ctx context.Context, ffprobePath, path string, limits MediaLimit
 	}
 
 	return meta, nil
+}
+
+// A stage panic must not leave a decoder blocked on a pipe or a zombie.
+// On all ordinary paths the caller already waited and classified its error.
+func reapMediaCommand(cmd *exec.Cmd) {
+	if cmd.ProcessState == nil {
+		_ = cmd.Cancel()
+		_ = cmd.Wait()
+	}
 }
 
 // localVideoSafetyArgs excludes playlist demuxers and network protocols. MOV

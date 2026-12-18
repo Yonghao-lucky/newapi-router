@@ -13,16 +13,16 @@ import (
 // metadata and an opaque body handle owned by the caller — never the body
 // itself, so a deep queue costs only a few words per entry.
 type waitingRequest struct {
-	lease    *Lease
-	bytes    int64
-	enqueued time.Time
-	ready    chan struct{}
-	// pos is the index inside the ring buffer, -1 while not parked.
+	lease     *Lease
+	bytes     int64
+	enqueued  time.Time
+	ready     chan struct{}
+	preparing bool // counted in all waiting limits, not ready for a running slot
+	// pos is the index inside the queue, -1 while not parked.
 	pos int
 }
 
-// waitQueue is a FIFO ring buffer with O(1) head pop and O(1) arbitrary
-// removal, which the timeout and cancellation paths need.
+// waitQueue is a FIFO with amortized O(1) removal from any position.
 type waitQueue struct {
 	items []*waitingRequest
 	head  int
@@ -65,23 +65,24 @@ func (w *waitQueue) remove(req *waitingRequest) bool {
 	return true
 }
 
-// compact renumbers the parked requests after enough slots were dropped from
-// the front, keeping the backing array from growing without bound.
+// Compact when half the slots are empty, including gaps behind an owner
+// stuck at their running limit. The head may stay parked across many releases.
 func (w *waitQueue) compact() {
-	if w.head == 0 || w.head*2 < len(w.items) {
+	if w.count*2 > len(w.items) {
 		return
 	}
-	remaining := copy(w.items, w.items[w.head:])
-	for i := remaining; i < len(w.items); i++ {
-		w.items[i] = nil
-	}
-	w.items = w.items[:remaining]
-	w.head = 0
-	for i, item := range w.items {
-		if item != nil {
-			item.pos = i
+	n := 0
+	for _, item := range w.items[w.head:] {
+		if item == nil {
+			continue
 		}
+		w.items[n] = item
+		item.pos = n
+		n++
 	}
+	clear(w.items[n:])
+	w.items = w.items[:n]
+	w.head = 0
 }
 
 // Queue is the single-instance bounded admission queue. Every admission
@@ -179,6 +180,13 @@ func (q *Queue) SetTempStorageBytes(bytes int64) {
 // On every rejection and on a queue timeout or cancellation, Acquire releases
 // whatever it reserved; the caller must not use a nil lease.
 func (q *Queue) Acquire(ctx context.Context, req AcquireRequest, handle any) (*Lease, error) {
+	return q.acquirePrepared(ctx, req, handle, nil)
+}
+
+// acquirePrepared reserves the waiting budget before spilling a parked body.
+// Immediate admissions skip prepare. A spill runs outside the lock and shares
+// one deadline with the subsequent wait, without losing the original position.
+func (q *Queue) acquirePrepared(ctx context.Context, req AcquireRequest, handle any, prepare func(context.Context) error) (*Lease, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -189,32 +197,38 @@ func (q *Queue) Acquire(ctx context.Context, req AcquireRequest, handle any) (*L
 		req.BodyBytes = 0
 	}
 
+	q.mu.Lock()
 	limits := q.limitsSnapshot()
-	lease := &Lease{
-		req:        req,
-		handle:     handle,
-		queuedAt:   time.Now(),
-		jobTimeout: limits.JobTimeout,
-		status:     JobStatusQueued,
-	}
-
-	waiting, err := q.enqueue(lease, limits)
-	if err != nil {
-		return nil, err
-	}
+	lease, waiting, err := q.enqueueLocked(req, handle, limits, prepare != nil)
+	q.mu.Unlock()
 	if waiting == nil {
-		return lease, nil
+		return lease, err
 	}
 
-	timer := time.NewTimer(limits.QueueTimeout)
-	defer timer.Stop()
+	waitCtx, cancel := context.WithDeadline(ctx, waiting.enqueued.Add(limits.QueueTimeout))
+	defer cancel()
+	if prepare != nil && waitCtx.Err() == nil {
+		err = runStage(waitCtx, func(ctx context.Context, _ JobStage) error {
+			return prepare(ctx)
+		}, JobStageDecoding)
+		if err != nil && waitCtx.Err() == nil {
+			return q.abandon(waiting, err)
+		}
+		q.mu.Lock()
+		if waitCtx.Err() == nil {
+			waiting.preparing = false
+			q.admitLocked()
+		}
+		q.mu.Unlock()
+	}
 
 	select {
 	case <-waiting.ready:
 		return waiting.lease, nil
-	case <-ctx.Done():
-		return q.abandon(waiting, contextFailure(ctx.Err()))
-	case <-timer.C:
+	case <-waitCtx.Done():
+		if err := ctx.Err(); err != nil {
+			return q.abandon(waiting, contextFailure(err))
+		}
 		return q.abandon(waiting, newAdmissionError(
 			CodeQueueTimeout,
 			"timed out waiting for a video preprocessing slot",
@@ -230,19 +244,19 @@ func (q *Queue) Acquire(ctx context.Context, req AcquireRequest, handle any) (*L
 //
 // A lease belongs to exactly one Execute; calling it twice is a programming
 // error whose second call fails without touching the slot.
-func (q *Queue) Execute(ctx context.Context, lease *Lease, handler StageHandler) (err error) {
+func (q *Queue) Execute(ctx context.Context, lease *Lease, handler StageHandler) error {
+	return q.execute(ctx, lease, handler, nil)
+}
+
+// execute lets the processor return workspace reservations before another
+// request can take the slot. Cleanup runs outside the queue lock.
+func (q *Queue) execute(ctx context.Context, lease *Lease, handler StageHandler, beforeRelease func()) (err error) {
 	if lease == nil {
 		return &StageError{Code: CodeInternal, Message: "nil lease"}
-	}
-	if handler == nil {
-		q.Release(lease, &StageError{Code: CodeInternal, Message: "missing stage handler"})
-		return &StageError{Code: CodeInternal, Message: "missing stage handler"}
 	}
 	if !lease.claimRun() {
 		return &StageError{Code: CodeInternal, Message: "lease already used"}
 	}
-
-	q.markRunning(lease)
 
 	runCtx := ctx
 	if runCtx == nil {
@@ -252,8 +266,8 @@ func (q *Queue) Execute(ctx context.Context, lease *Lease, handler StageHandler)
 	defer cancel()
 
 	defer func() {
-		if recovered := recover(); recovered != nil {
-			log.Printf("video_preprocess: stage panic for request %q: %v", lease.req.RequestID, recovered)
+		if recover() != nil {
+			log.Printf("video_preprocess: panic for request %q at stage %s", lease.req.RequestID, lease.Stage())
 			err = &StageError{
 				Code:    CodeProcessingFailed,
 				Stage:   lease.Stage(),
@@ -263,7 +277,14 @@ func (q *Queue) Execute(ctx context.Context, lease *Lease, handler StageHandler)
 		}
 		q.Release(lease, err)
 	}()
+	if beforeRelease != nil {
+		defer beforeRelease()
+	}
+	if handler == nil {
+		return &StageError{Code: CodeInternal, Message: "missing stage handler"}
+	}
 
+	q.markRunning(lease)
 	for _, stage := range pipelineStages {
 		if ctxErr := runCtx.Err(); ctxErr != nil {
 			return contextFailure(ctxErr)
@@ -369,42 +390,40 @@ func (q *Queue) WaitEstimate(userID int) time.Duration {
 	return time.Duration(q.waitEstimateMillisLocked(userID, q.limitsSnapshot())) * time.Millisecond
 }
 
-// enqueue reserves capacity and either admits the request immediately, in which
-// case it returns a nil waiter, or parks it.
-func (q *Queue) enqueue(lease *Lease, limits AdmissionLimits) (*waitingRequest, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	if err := q.checkStorageLocked(limits, lease.req.BodyBytes); err != nil {
-		return nil, err
+// enqueueLocked checks and reserves all applicable limits in one critical section.
+func (q *Queue) enqueueLocked(req AcquireRequest, handle any, limits AdmissionLimits, preparing bool) (*Lease, *waitingRequest, error) {
+	if err := q.checkStorageLocked(limits, req.BodyBytes); err != nil {
+		return nil, nil, err
 	}
-	if q.canRunLocked(limits, lease.req.UserID) {
+	canRun := q.canRunLocked(limits, req.UserID)
+	if !canRun {
+		if err := q.checkWaitingLocked(limits, req); err != nil {
+			return nil, nil, err
+		}
+	}
+	lease := &Lease{
+		req:        req,
+		handle:     handle,
+		queuedAt:   time.Now(),
+		jobTimeout: limits.JobTimeout,
+		status:     JobStatusQueued,
+	}
+	if canRun {
 		q.admitLeaseLocked(lease)
-		return nil, nil
-	}
-	if err := q.checkWaitingLocked(limits, lease.req); err != nil {
-		return nil, err
-	}
-
-	if estimated := q.waitEstimateMillisLocked(lease.req.UserID, limits); estimated > limits.MaxEstimatedWait.Milliseconds() {
-		return nil, newAdmissionError(
-			CodeEstimatedWait,
-			"projected queue wait exceeds the admission limit",
-			429,
-			retryAfterSeconds(time.Duration(estimated)*time.Millisecond, 1, 3600),
-		)
+		return lease, nil, nil
 	}
 
 	waiting := &waitingRequest{
-		lease:    lease,
-		bytes:    lease.req.BodyBytes,
-		enqueued: time.Now(),
-		ready:    make(chan struct{}),
+		lease:     lease,
+		bytes:     req.BodyBytes,
+		enqueued:  lease.queuedAt,
+		ready:     make(chan struct{}),
+		preparing: preparing,
 	}
 	q.queue.push(waiting)
 	q.waitingBytes += waiting.bytes
-	q.waitingByUser[lease.req.UserID]++
-	return waiting, nil
+	q.waitingByUser[req.UserID]++
+	return lease, waiting, nil
 }
 
 // abandon removes a parked request after a queue timeout or a cancellation. It
@@ -447,8 +466,8 @@ func (q *Queue) admitLocked() {
 	}
 }
 
-// nextAdmissibleLocked returns the oldest parked request whose owner is below
-// their running share, skipping throttled owners. The caller holds q.mu.
+// nextAdmissibleLocked returns the oldest ready request whose owner is below
+// their running share. A slow spill cannot block other users. The caller holds q.mu.
 //
 // The admitted request keeps its slot until Release, which is why a parked
 // request needs no second storage check: it was admitted to the queue under the
@@ -456,7 +475,7 @@ func (q *Queue) admitLocked() {
 func (q *Queue) nextAdmissibleLocked(limits AdmissionLimits) *waitingRequest {
 	for i := q.queue.head; i < len(q.queue.items); i++ {
 		waiting := q.queue.items[i]
-		if waiting == nil || waiting.pos != i {
+		if waiting == nil || waiting.pos != i || waiting.preparing {
 			continue
 		}
 		if !q.canRunUserLocked(limits, waiting.lease.req.UserID) {
@@ -519,6 +538,14 @@ func (q *Queue) checkWaitingLocked(limits AdmissionLimits, req AcquireRequest) e
 	}
 	if q.waitingByUserLocked(req.UserID) >= limits.MaxWaitingPerUser {
 		return q.rejectLocked(CodeUserLimit, "user reached the video preprocessing queue limit", 429, retryAfter)
+	}
+	if retryAfter > limits.MaxEstimatedWait.Milliseconds() {
+		return newAdmissionError(
+			CodeEstimatedWait,
+			"projected queue wait exceeds the admission limit",
+			429,
+			retryAfterSeconds(time.Duration(retryAfter)*time.Millisecond, 1, 3600),
+		)
 	}
 	return nil
 }

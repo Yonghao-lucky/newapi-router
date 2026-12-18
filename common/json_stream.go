@@ -2,6 +2,7 @@ package common
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,19 +13,28 @@ import (
 // be inspected for routing without allocating a second request-sized string.
 // Scalar decoding remains in the host codec; errors never include payload data.
 type JSONTokenDecoder struct {
-	reader   *bufio.Reader
-	input    jsonStreamInput
-	stack    []jsonStreamState
-	rootRead bool
-	err      error
+	reader      *bufio.Reader
+	input       jsonStreamInput
+	stringStart int64
+	stack       []jsonStreamState
+	rootRead    bool
+	err         error
 }
 
 type jsonStreamInput struct {
 	io.Reader
+	ctx  context.Context
 	read int64
 }
 
 func (in *jsonStreamInput) Read(p []byte) (int, error) {
+	// The first buffer lets the inspector identify a video for completion
+	// reporting. Stop before fetching another block of a canceled payload.
+	if in.read > 0 && in.ctx != nil {
+		if err := in.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	n, err := in.Reader.Read(p)
 	in.read += int64(n)
 	return n, err
@@ -35,6 +45,10 @@ func (in *jsonStreamInput) Read(p []byte) (int, error) {
 func (d *JSONTokenDecoder) InputOffset() int64 {
 	return d.input.read - int64(d.reader.Buffered())
 }
+
+// StringOffset returns the opening quote's byte offset for the most recently
+// read string token. Together with InputOffset this identifies its raw bytes.
+func (d *JSONTokenDecoder) StringOffset() int64 { return d.stringStart }
 
 type jsonStreamState uint8
 
@@ -49,7 +63,13 @@ const (
 )
 
 func NewJSONTokenDecoder(reader io.Reader) *JSONTokenDecoder {
-	d := &JSONTokenDecoder{input: jsonStreamInput{Reader: reader}}
+	return NewJSONTokenDecoderWithContext(nil, reader)
+}
+
+// NewJSONTokenDecoderWithContext checks cancellation between buffered reads,
+// including while skipping a single large string.
+func NewJSONTokenDecoderWithContext(ctx context.Context, reader io.Reader) *JSONTokenDecoder {
+	d := &JSONTokenDecoder{input: jsonStreamInput{Reader: reader, ctx: ctx}}
 	d.reader = bufio.NewReaderSize(&d.input, 4096)
 	return d
 }
@@ -207,12 +227,25 @@ func (d *JSONTokenDecoder) token(stringLimit int) (json.Token, error) {
 	}
 }
 func (d *JSONTokenDecoder) stringToken(limit int) (string, error) {
+	d.stringStart = d.InputOffset()
 	_, _ = d.reader.ReadByte()
 	var raw []byte
 	if limit != 0 {
 		raw = append(raw, '"')
 	}
 	for {
+		capture := limit < 0 || (limit > 0 && len(raw) <= limit)
+		if !capture && d.reader.Buffered() > 0 {
+			// Skip ordinary string bytes in place. The slow path still
+			// validates escapes, controls and the closing quote, including
+			// escapes split across two buffers.
+			chunk, _ := d.reader.Peek(d.reader.Buffered())
+			n := 0
+			for n < len(chunk) && chunk[n] >= 0x20 && chunk[n] != '"' && chunk[n] != '\\' {
+				n++
+			}
+			_, _ = d.reader.Discard(n)
+		}
 		b, err := d.reader.ReadByte()
 		if err != nil {
 			return "", err
@@ -220,7 +253,6 @@ func (d *JSONTokenDecoder) stringToken(limit int) (string, error) {
 		if b == '"' {
 			break
 		}
-		capture := limit < 0 || (limit > 0 && len(raw) <= limit)
 		if capture {
 			raw = append(raw, b)
 		}

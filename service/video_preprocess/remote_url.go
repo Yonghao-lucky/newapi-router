@@ -17,6 +17,10 @@ import (
 	"github.com/QuantumNous/new-api/setting/video_preprocess_setting"
 )
 
+// Bound the URL itself before parsing it or constructing HTTP requests.
+// This is separate from the configured limit on downloaded media bytes.
+const maxRemoteVideoURLBytes = 1 << 20
+
 // RemoteURLConfig is a request snapshot. Admission and temporary-file ownership
 // belong to the caller; this downloader never changes global fetch settings.
 type RemoteURLConfig struct {
@@ -67,6 +71,9 @@ func (d remoteVideoDownloader) download(ctx context.Context, rawURL string, dst 
 	if !cfg.Enabled {
 		return result, newError(CodeInvalidDataURL, "remote video URLs are disabled")
 	}
+	if len(rawURL) > maxRemoteVideoURLBytes {
+		return result, newError(CodeInvalidDataURL, "remote video URL is too long")
+	}
 	if cfg.DownloadTimeout <= 0 || maxBytes <= 0 || dst == nil {
 		return result, newError(CodeInvalidConfig, "remote video download limits are invalid")
 	}
@@ -77,12 +84,11 @@ func (d remoteVideoDownloader) download(ctx context.Context, rawURL string, dst 
 		return result, newError(CodeInvalidDataURL, "remote video URL is invalid")
 	}
 	if host, hostErr := video_preprocess_setting.NormalizeRemoteHost(parsed.Hostname()); hostErr == nil {
-		result.SourceHost = host
+		result.SourceHost = strings.Clone(host)
 	}
 	if err = validateRemoteVideoURL(parsed, cfg); err != nil {
 		return result, err
 	}
-	result.SourceHost = parsed.Hostname()
 	transport := &http.Transport{
 		Proxy: nil,
 		// net/http detaches dial contexts to reuse connections. These downloads

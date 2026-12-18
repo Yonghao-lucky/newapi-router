@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -401,6 +402,155 @@ func TestZeroWaitingLimitsRejectInsteadOfQueueing(t *testing.T) {
 	q.Release(running, nil)
 }
 
+func TestAdmissionBeforeSpill(t *testing.T) {
+	limits := testLimits()
+	limits.MaxRunningPerUser = 1
+	q := newTestQueue(t, limits)
+	held := acquireOK(t, t.Context(), q, testRequest("held", 1, 10))
+	defer q.Release(held, nil)
+	req := testRequest("next", 1, 100)
+
+	noSpill := func(context.Context) error {
+		t.Error("immediate admission and rejection must skip disk preparation")
+		return context.Canceled
+	}
+	lease, err := q.acquirePrepared(t.Context(), testRequest("immediate", 2, 100), nil, noSpill)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	q.Release(lease, nil)
+	assert.Zero(t, q.Snapshot().WaitingJobs)
+	assert.Zero(t, q.Snapshot().WaitingBytes)
+
+	for _, tc := range []struct {
+		code string
+		set  func(*AdmissionLimits)
+	}{
+		{CodeStorageExhausted, func(l *AdmissionLimits) { l.TempStorageCapacity = 99 }},
+		{CodeQueueFull, func(l *AdmissionLimits) { l.MaxWaitingJobs = 0 }},
+		{CodeQueueBytes, func(l *AdmissionLimits) { l.MaxWaitingBytes = 99 }},
+		{CodeUserLimit, func(l *AdmissionLimits) { l.MaxWaitingPerUser = 0 }},
+		{CodeEstimatedWait, func(l *AdmissionLimits) { l.MaxEstimatedWait = time.Second }},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			next := limits
+			tc.set(&next)
+			require.NoError(t, q.SetLimits(next))
+			lease, err := q.acquirePrepared(t.Context(), req, nil, noSpill)
+			require.Nil(t, lease)
+			before := requireErrorCode(t, err, tc.code)
+			_, err = q.Acquire(t.Context(), req, nil)
+			after := requireErrorCode(t, err, tc.code)
+			assert.Equal(t, after.RetryAfterSecs, before.RetryAfterSecs)
+			assert.Equal(t, 1, q.Snapshot().RunningJobs)
+			assert.Zero(t, q.Snapshot().WaitingJobs)
+		})
+	}
+}
+
+func TestSpillReservesWaitingBudgetAndKeepsPosition(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limits := testLimits()
+		limits.MaxRunningJobs, limits.MaxRunningPerUser = 1, 1
+		limits.MaxWaitingJobs, limits.MaxWaitingPerUser = 3, 1
+		limits.MaxWaitingBytes = 300
+		q := newTestQueue(t, limits)
+		held := acquireOK(t, t.Context(), q, testRequest("held", 1, 10))
+		prepared := make(chan struct{})
+		spill := make(chan acquireResult, 1)
+		go func() {
+			lease, err := q.acquirePrepared(t.Context(), testRequest("spill", 2, 100), nil, func(ctx context.Context) error {
+				select {
+				case <-prepared:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			})
+			spill <- acquireResult{lease: lease, err: err}
+		}()
+		synctest.Wait()
+		assert.Equal(t, 1, q.WaitingForUser(2))
+		assert.EqualValues(t, 100, q.Snapshot().WaitingBytes)
+		_, err := q.Acquire(t.Context(), testRequest("same user", 2, 1), nil)
+		requireErrorCode(t, err, CodeUserLimit)
+		_, err = q.Acquire(t.Context(), testRequest("too large", 3, 201), nil)
+		requireErrorCode(t, err, CodeQueueBytes)
+
+		first := acquireAsync(t.Context(), q, testRequest("ready", 3, 100))
+		synctest.Wait()
+		last := acquireAsync(t.Context(), q, testRequest("last", 4, 100))
+		synctest.Wait()
+		_, err = q.Acquire(t.Context(), testRequest("overflow", 5, 1), nil)
+		requireErrorCode(t, err, CodeQueueFull)
+
+		// A ready request can run during the spill. As soon as the spill
+		// finishes it has priority over the remaining later arrivals.
+		q.Release(held, nil)
+		ready := admittedLease(t, q, <-first)
+		close(prepared)
+		synctest.Wait()
+		q.Release(ready, nil)
+		q.Release(admittedLease(t, q, <-spill), nil)
+		q.Release(admittedLease(t, q, <-last), nil)
+		assert.Zero(t, q.Snapshot().RunningJobs)
+		assert.Zero(t, q.Snapshot().WaitingBytes)
+	})
+}
+
+func TestSpillCompletesAfterSlotOpens(t *testing.T) {
+	for _, tc := range []struct{ name, code string }{
+		{"ready", ""},
+		{"storage failure", CodeStorageFailed},
+		{"panic", CodeProcessingFailed},
+		{"canceled", CodeProcessingCanceled},
+		{"queue timeout", CodeQueueTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				limits := testLimits()
+				limits.MaxRunningJobs, limits.MaxRunningPerUser = 1, 1
+				q := newTestQueue(t, limits)
+				held := acquireOK(t, t.Context(), q, testRequest("held", 1, 10))
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				lease, err := q.acquirePrepared(ctx, testRequest("spill", 2, 100), nil, func(waitCtx context.Context) error {
+					// A slot opens during the spill. Only a successful spill may take it.
+					q.Release(held, nil)
+					switch tc.name {
+					case "ready":
+						return nil
+					case "panic":
+						panic("private workspace")
+					case "canceled":
+						cancel()
+						return nil
+					case "queue timeout":
+						<-waitCtx.Done()
+						return waitCtx.Err()
+					default:
+						return newError(CodeStorageFailed, "storage failure")
+					}
+				})
+				if tc.code == "" {
+					require.NoError(t, err)
+					require.NotNil(t, lease)
+					assert.Equal(t, 1, q.RunningForUser(2))
+					q.Release(lease, nil)
+				} else {
+					require.Nil(t, lease)
+					require.Error(t, err)
+					assert.Equal(t, tc.code, CodeOf(err))
+					assert.NotContains(t, err.Error(), "private workspace")
+				}
+				assert.Zero(t, q.WaitingForUser(2))
+				assert.Zero(t, q.Snapshot().WaitingJobs)
+				assert.Zero(t, q.Snapshot().WaitingBytes)
+				assert.Zero(t, q.Snapshot().RunningJobs)
+			})
+		})
+	}
+}
+
 func TestEstimatedWaitRejection(t *testing.T) {
 	limits := testLimits()
 	limits.MaxRunningJobs = 1
@@ -670,6 +820,53 @@ func TestStagePanicReleasesSlot(t *testing.T) {
 
 	next := acquireOK(t, context.Background(), q, testRequest("r2", 1, 10))
 	require.NoError(t, q.Execute(context.Background(), next, noopStage))
+}
+
+func TestExecuteCleansUpBeforeWakingWaiters(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cancel       bool
+		panicCleanup bool
+		wantCode     string
+	}{
+		{name: "success"},
+		{name: "canceled before first stage", cancel: true, wantCode: CodeProcessingCanceled},
+		{name: "cleanup panic", panicCleanup: true, wantCode: CodeProcessingFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limits := testLimits()
+			limits.MaxRunningJobs = 1
+			q := newTestQueue(t, limits)
+			held := acquireOK(t, t.Context(), q, testRequest("held", 1, 10))
+			next := parkAsync(t, t.Context(), q, 2, "next", 20)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			calls := 0
+			err := q.execute(ctx, held, noopStage, func() {
+				calls++
+				assert.Equal(t, 1, q.RunningForUser(1))
+				assert.Equal(t, 1, q.WaitingForUser(2))
+				if tc.panicCleanup {
+					panic("private workspace")
+				}
+			})
+			assert.Equal(t, 1, calls)
+			if tc.wantCode == "" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				assert.Equal(t, tc.wantCode, CodeOf(err))
+				assert.NotContains(t, err.Error(), "private workspace")
+			}
+			require.Equal(t, 1, q.RunningForUser(2))
+			q.Release(admittedLease(t, q, <-next), nil)
+			assert.Zero(t, q.Snapshot().RunningJobs)
+			assert.Zero(t, q.Snapshot().WaitingBytes)
+		})
+	}
 }
 
 // A stage failure keeps the failed stage visible for the task record and stops
@@ -1080,12 +1277,21 @@ func TestWaitQueueRemovalFromMiddleAndFront(t *testing.T) {
 	require.False(t, queue.remove(nil))
 	require.Same(t, items[0], queue.first())
 
+	// The first owner remains throttled while later requests leave. A
+	// bounded set of waiters must not keep growing the scan range.
+	require.True(t, queue.remove(items[1]))
+	for range 3 {
+		transient := &waitingRequest{}
+		queue.push(transient)
+		require.True(t, queue.remove(transient))
+	}
+	assert.LessOrEqual(t, len(queue.items), len(items))
+	require.Same(t, items[0], queue.first())
 	require.True(t, queue.remove(items[0]))
-	require.Same(t, items[1], queue.first())
-	require.Equal(t, 2, queue.len())
+	require.Same(t, items[3], queue.first())
+	require.Equal(t, 1, queue.len())
 
 	require.True(t, queue.remove(items[3]))
-	require.True(t, queue.remove(items[1]))
 	require.Equal(t, 0, queue.len())
 	require.Nil(t, queue.first())
 }

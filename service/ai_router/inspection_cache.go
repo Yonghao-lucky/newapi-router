@@ -1,6 +1,8 @@
 package ai_router
 
 import (
+	"context"
+
 	"github.com/QuantumNous/new-api/common"
 	"github.com/gin-gonic/gin"
 )
@@ -58,7 +60,11 @@ func InspectStoredChatRequest(c *gin.Context, storage common.BodyStorage, valida
 		return ChatInspection{}, err
 	}
 	defer reader.Close()
-	inspection, err := inspectChatRequest(reader, validate)
+	var ctx context.Context
+	if c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	inspection, err := inspectChatRequest(ctx, reader, validate)
 	if err == nil {
 		c.Set(inspectionCacheKey, cachedChatInspection{storage, inspection, validate})
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -29,7 +31,7 @@ import (
 func TestBase64ExactBoundsAndCancellation(t *testing.T) {
 	for _, payload := range []string{"YQ==", "YWI=", "YWJj", "YQ", "YWI"} {
 		t.Run(payload, func(t *testing.T) {
-			u, size, err := parseVideoDataURL("data:video/mp4;base64,"+payload, nil)
+			u, size, err := parseVideoDataURL([]byte("data:video/mp4;base64,"+payload), nil)
 			require.NoError(t, err)
 			expected := "abc"[:size]
 			var out bytes.Buffer
@@ -42,7 +44,7 @@ func TestBase64ExactBoundsAndCancellation(t *testing.T) {
 		})
 	}
 	for _, payload := range []string{"YR==", "YQ=", "YQ==YQ==", "YW\nJj", "!!!!"} {
-		u, _, err := parseVideoDataURL("data:video/mp4;base64,"+payload, nil)
+		u, _, err := parseVideoDataURL([]byte("data:video/mp4;base64,"+payload), nil)
 		if err == nil {
 			_, err = decodeVideoDataURL(context.Background(), u, io.Discard, 100)
 		}
@@ -52,15 +54,84 @@ func TestBase64ExactBoundsAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	writer := &cancelAfterWrite{cancel: cancel}
 	payload := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 512<<10))
-	u, _, err := parseVideoDataURL("data:video/mp4;base64,"+payload, nil)
+	u, _, err := parseVideoDataURL([]byte("data:video/mp4;base64,"+payload), nil)
 	require.NoError(t, err)
 	_, err = decodeVideoDataURL(ctx, u, writer, 1<<20)
 	assert.Equal(t, CodeProcessingCanceled, CodeOf(err))
 	assert.Equal(t, 1, writer.calls, "cancellation stops before writing another block")
 	for _, url := range []string{"SECRET://example", "data:video/SECRET;base64,AAAA", "data:video/mp4;SECRET;base64,AAAA"} {
-		_, _, err := parseVideoDataURL(url, []string{"video/mp4"})
+		_, _, err := parseVideoDataURL([]byte(url), []string{"video/mp4"})
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "SECRET")
+	}
+}
+
+func TestStreamedVideoStrictDecoding(t *testing.T) {
+	const block = 256 << 10
+	// End the initial read inside a unicode escape, and place padding
+	// precisely on a block boundary so that trailing data needs a peek.
+	split := strings.Repeat("A", block-2)
+	padded := strings.Repeat("A", block-4) + "YQ=="
+	for _, tc := range []struct {
+		name, raw, code string
+		maxBytes        int64
+		want            string
+	}{
+		{"unicode", split + `\u002f\/`, "", block * 3 / 4, split + "//"},
+		{"exact limit", padded, "", block*3/4 - 2, padded},
+		{"padded before end", padded + "YQ==", CodeInvalidBase64, block, ""},
+		{"unpadded", `Y\u0051`, "", 1, "YQ=="},
+		{"overflow", "YWJj", CodeTooLarge, 2, ""},
+		{"unused bits", "YR==", CodeInvalidBase64, 1, ""},
+		{"newline", `YW\nJj`, CodeInvalidBase64, 3, ""},
+		{"non-ASCII", `Y\u0141==`, CodeInvalidBase64, 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := io.NewSectionReader(strings.NewReader(tc.raw), 0, int64(len(tc.raw)))
+			u, err := parseStreamedVideo(VideoInput{stream: src, inlineMIME: "video/mp4"}, nil)
+			require.NoError(t, err)
+			var out bytes.Buffer
+			n, err := decodeVideoDataURL(t.Context(), u, &out, tc.maxBytes)
+			require.LessOrEqual(t, n, tc.maxBytes)
+			assert.Equal(t, n, int64(out.Len()))
+			if tc.code != "" {
+				require.Error(t, err)
+				assert.Equal(t, tc.code, CodeOf(err))
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, base64.StdEncoding.EncodeToString(out.Bytes()))
+		})
+	}
+	short := io.NewSectionReader(strings.NewReader("YWJj"), 0, 8)
+	u, err := parseStreamedVideo(VideoInput{stream: short, inlineMIME: "video/mp4"}, nil)
+	require.NoError(t, err)
+	_, err = decodeVideoDataURL(t.Context(), u, io.Discard, 8)
+	require.Error(t, err)
+	assert.Equal(t, CodeStorageFailed, CodeOf(err))
+
+	longHeader := "data:video/mp4;" + strings.Repeat(";", 5000) + `\fbase64\u002cYWJj`
+	src := io.NewSectionReader(strings.NewReader(longHeader), 0, int64(len(longHeader)))
+	u, err = parseStreamedVideo(VideoInput{stream: src}, []string{"video/mp4"})
+	require.NoError(t, err)
+	var out bytes.Buffer
+	_, err = decodeVideoDataURL(t.Context(), u, &out, 3)
+	require.NoError(t, err)
+	assert.Equal(t, "abc", out.String())
+
+	for _, size := range []int{64 << 10, 64<<10 + 1} {
+		header := "data:video/mp4;base64"
+		raw := header + strings.Repeat(";", size-len(header)) + ",YWJj"
+		_, _, memoryErr := parseVideoDataURL([]byte(raw), nil)
+		src := io.NewSectionReader(strings.NewReader(raw), 0, int64(len(raw)))
+		_, streamErr := parseStreamedVideo(VideoInput{stream: src}, nil)
+		if size == 64<<10 {
+			require.NoError(t, memoryErr)
+			require.NoError(t, streamErr)
+		} else {
+			assert.Equal(t, CodeInvalidDataURL, CodeOf(memoryErr))
+			assert.Equal(t, CodeInvalidDataURL, CodeOf(streamErr))
+		}
 	}
 }
 
@@ -92,6 +163,38 @@ type cancelAfterWrite struct {
 
 func (w *cancelAfterWrite) Write(p []byte) (int, error) { w.calls++; w.cancel(); return len(p), nil }
 
+func TestImmediateVideoPreservesMemoryBodyOnFailure(t *testing.T) {
+	previous := common.GetDiskCacheConfig()
+	config := previous
+	config.Enabled = false
+	common.SetDiskCacheConfig(config)
+	t.Cleanup(func() { common.SetDiskCacheConfig(previous) })
+	p, err := NewProcessor(testEngineConfig(t))
+	require.NoError(t, err)
+
+	// Large enough to spill when queued. The invalid container fails after
+	// decoding and must leave the original request available for replay.
+	body := videoBody("kimi-k3", 0, "data:video/mp4;base64,"+strings.Repeat("A", 8<<20))
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	defer common.CleanupBodyStorage(c)
+	_, err = p.Process(t.Context(), ProcessInput{UserID: 1, Model: "kimi-k3", Ctx: c})
+	require.Error(t, err)
+	require.Equal(t, CodeUnsupportedFormat, CodeOf(err))
+	storage, err := common.GetBodyStorage(c)
+	require.NoError(t, err)
+	assert.False(t, storage.IsDisk())
+	replay, err := c.Request.GetBody()
+	require.NoError(t, err)
+	defer replay.Close()
+	data, err := io.ReadAll(replay)
+	require.NoError(t, err)
+	assert.Equal(t, body, string(data))
+	assert.Zero(t, p.Snapshot().RunningJobs)
+	assert.Zero(t, p.Snapshot().TempStorageBytes)
+	assert.Zero(t, p.queue.Snapshot().TempStorageBytes)
+}
+
 func TestQueuedVideoSpillsWithCacheDisabledAndPreservesReplay(t *testing.T) {
 	// The ordinary gateway cache is disabled: video still has to leave the heap.
 	cacheConfig := common.GetDiskCacheConfig()
@@ -114,9 +217,18 @@ func TestQueuedVideoSpillsWithCacheDisabledAndPreservesReplay(t *testing.T) {
 	storage, err := common.GetBodyStorage(c)
 	require.NoError(t, err)
 	require.False(t, storage.IsDisk())
+	noWait := cfg
+	noWait.Admission.MaxWaitingJobs = 0
+	require.NoError(t, p.SetConfig(noWait))
+	_, err = p.Process(ctx, ProcessInput{UserID: 2, Model: "kimi-k3", Ctx: c})
+	require.Error(t, err)
+	assert.Equal(t, CodeQueueFull, CodeOf(err))
+	assert.False(t, storage.IsDisk(), "known queue rejection must not spill a large body")
+	assert.Zero(t, p.Snapshot().TempStorageBytes)
+	require.NoError(t, p.SetConfig(cfg))
 	done := make(chan error, 1)
 	go func() { _, err := p.Process(ctx, ProcessInput{UserID: 2, Model: "kimi-k3", Ctx: c}); done <- err }()
-	require.Eventually(t, func() bool { return p.Snapshot().WaitingJobs == 1 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return p.Snapshot().WaitingJobs == 1 && storage.IsDisk() }, 5*time.Second, time.Millisecond)
 	assert.True(t, storage.IsDisk())
 	assert.Equal(t, int64(len(body)), p.Snapshot().WaitingBytes)
 	assert.GreaterOrEqual(t, p.Snapshot().TempStorageBytes, int64(len(body)))
@@ -145,55 +257,163 @@ func TestQueuedVideoSpillsWithCacheDisabledAndPreservesReplay(t *testing.T) {
 	assert.Empty(t, entries)
 }
 
+func TestDiskVideoRewriteMatchesMemoryAndPreservesFailedReplay(t *testing.T) {
+	previous := common.GetDiskCacheConfig()
+	t.Cleanup(func() { common.SetDiskCacheConfig(previous) })
+	common.SetDiskCacheConfig(common.DiskCacheConfig{})
+	cfg := testEngineConfig(t)
+	p, err := NewProcessor(cfg)
+	require.NoError(t, err)
+	url := fixtureVideo(t, "slides")
+	body := videoBody("kimi-k3", 1, url, url)
+	expected, err := p.Process(t.Context(), ProcessInput{Model: "kimi-k3", Body: []byte(body)})
+	require.NoError(t, err)
+	cache := t.TempDir()
+	common.SetDiskCacheConfig(common.DiskCacheConfig{Enabled: true, Path: cache, MaxSizeMB: 64})
+	escaped := strings.ReplaceAll(url, "/", `\/`)
+	for _, malformed := range []bool{false, true} {
+		data := videoBody("kimi-k3", 1, escaped, escaped)
+		if malformed {
+			data = videoBody("kimi-k3", 1, escaped, "data:video/mp4;base64,!!!!")
+		}
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(data))
+		storage, err := common.GetBodyStorage(c)
+		require.NoError(t, err)
+		require.True(t, storage.IsDisk())
+		result, err := p.Process(t.Context(), ProcessInput{Model: "kimi-k3", Ctx: c})
+		if malformed {
+			require.Error(t, err)
+			assert.Equal(t, CodeInvalidBase64, CodeOf(err))
+			assert.Nil(t, result)
+		} else {
+			require.NoError(t, err)
+			require.True(t, result.Installed)
+			assert.Equal(t, expected.RewrittenBody(), result.RewrittenBody())
+			data = string(result.RewrittenBody())
+		}
+		reader, err := c.Request.GetBody()
+		require.NoError(t, err)
+		replayed, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		require.NoError(t, reader.Close())
+		assert.Equal(t, data, string(replayed))
+		common.CleanupBodyStorage(c)
+		assert.Zero(t, p.Snapshot().RunningJobs)
+		assert.Zero(t, p.Snapshot().TempStorageBytes)
+		assert.Zero(t, p.queue.Snapshot().TempStorageBytes)
+		files, _, err := common.GetDiskCacheInfo()
+		require.NoError(t, err)
+		assert.Zero(t, files)
+	}
+}
+
 func TestStorageReservationsCoverOutstandingWrites(t *testing.T) {
 	cfg := testEngineConfig(t)
 	cfg.Admission.TempStorageCapacity = 100
 	p, err := NewProcessor(cfg)
 	require.NoError(t, err)
-	release, err := p.reserveStorage(cfg, 60)
+	release, err := p.reserveStorage(t.Context(), cfg, 60)
 	require.NoError(t, err)
-	_, err = p.reserveStorage(cfg, 41)
-	assert.Equal(t, CodeStorageExhausted, CodeOf(err))
+	for _, amount := range []int64{-1, 41, math.MaxInt64} {
+		_, err = p.reserveStorage(t.Context(), cfg, amount)
+		assert.Equal(t, CodeStorageExhausted, CodeOf(err))
+	}
 	release()
 	release()
-	next, err := p.reserveStorage(cfg, 100)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = p.reserveStorage(canceled, cfg, 100)
+	assert.Equal(t, CodeProcessingCanceled, CodeOf(err))
+	expired, stop := context.WithDeadline(t.Context(), time.Unix(1, 0))
+	defer stop()
+	_, err = p.reserveStorage(expired, cfg, 100)
+	assert.Equal(t, CodeProcessingTimeout, CodeOf(err))
+	next, err := p.reserveStorage(t.Context(), cfg, 100)
 	require.NoError(t, err)
 	next()
 	cfg.Admission.TempStorageCapacity = 0
-	_, err = p.reserveStorage(cfg, 1<<60)
+	_, err = p.reserveStorage(t.Context(), cfg, 1<<60)
 	assert.Equal(t, CodeDiskStorageExhausted, CodeOf(err))
 }
 
-func TestDownloadSlotsBoundWorkAndReleaseAfterCancellation(t *testing.T) {
-	p, err := NewProcessor(testEngineConfig(t))
+func TestStorageReservationsIncludeSharedWorkspaceFiles(t *testing.T) {
+	cfg := testEngineConfig(t)
+	p, err := NewProcessor(cfg)
 	require.NoError(t, err)
-	first, err := p.acquireDownload(context.Background(), 1)
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		release, waitErr := p.acquireDownload(ctx, 1)
-		if release != nil {
-			release()
-		}
-		done <- waitErr
-	}()
-	cancel()
-	select {
-	case err := <-done:
-		assert.Equal(t, CodeProcessingCanceled, CodeOf(err))
-	case <-time.After(5 * time.Second):
-		t.Fatal("download slot wait did not stop on cancellation")
+	// Cover both a backlog of spooled requests and a multi-frame export.
+	// None belongs to this processor. Unrelated directories must be ignored.
+	const spools, frames = 132, 80
+	for i := range spools {
+		dir := filepath.Join(cfg.Media.TempRoot, fmt.Sprintf("vp-other-%d", i))
+		require.NoError(t, os.Mkdir(dir, 0700))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "body"), []byte("abcd"), 0600))
 	}
-	first()
-	first() // A cleanup repeated by error handling must not create extra capacity.
-	second, err := p.acquireDownload(context.Background(), 1)
+	video := filepath.Join(cfg.Media.TempRoot, "vp-export")
+	require.NoError(t, os.Mkdir(video, 0700))
+	for i := range frames {
+		require.NoError(t, os.WriteFile(filepath.Join(video, fmt.Sprintf("frame-%d.jpg", i)), []byte("abc"), 0600))
+	}
+	other := filepath.Join(cfg.Media.TempRoot, "unrelated")
+	require.NoError(t, os.Mkdir(other, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(other, "extra"), []byte("x"), 0600))
+	const used = spools*4 + frames*3
+	assert.EqualValues(t, used, p.Snapshot().TempStorageBytes)
+	cfg.Admission.TempStorageCapacity = used + 10
+	_, err = p.reserveStorage(t.Context(), cfg, 11)
+	assert.Equal(t, CodeStorageExhausted, CodeOf(err))
+	release, err := p.reserveStorage(t.Context(), cfg, 10)
 	require.NoError(t, err)
-	defer second()
-	expired, stop := context.WithDeadline(context.Background(), time.Unix(1, 0))
-	defer stop()
-	_, err = p.acquireDownload(expired, 1)
-	assert.Equal(t, CodeProcessingTimeout, CodeOf(err))
+	release()
+	cfg.Admission.TempStorageCapacity = math.MaxInt64
+	_, err = p.reserveStorage(t.Context(), cfg, math.MaxInt64-1)
+	assert.Equal(t, CodeStorageExhausted, CodeOf(err))
+}
+
+func TestDownloadSlotsBoundWorkAndReleaseAfterCancellation(t *testing.T) {
+	old := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(old) })
+	synctest.Test(t, func(t *testing.T) {
+		p, err := NewProcessor(testEngineConfig(t))
+		require.NoError(t, err)
+		for i := range 3 {
+			lease, err := p.queue.Acquire(t.Context(), AcquireRequest{UserID: i + 1}, nil)
+			require.NoError(t, err)
+			defer p.queue.Release(lease, nil)
+		}
+		first, err := p.acquireDownload(t.Context(), 1)
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			release, waitErr := p.acquireDownload(ctx, 1)
+			if release != nil {
+				release()
+			}
+			done <- waitErr
+		}()
+		synctest.Wait()
+		// A transfer and a waiter hold admission slots but leave all
+		// three configured decoder threads available to the local clip.
+		assert.Equal(t, 3, p.queue.Snapshot().RunningJobs)
+		assert.Equal(t, 3, p.decoderThreads(3))
+		cancel()
+		assert.Equal(t, CodeProcessingCanceled, CodeOf(<-done))
+		assert.Equal(t, 2, p.decoderThreads(3))
+		first()
+		first() // A repeated cleanup must not create extra capacity.
+		assert.Equal(t, 1, p.decoderThreads(3))
+
+		second, err := p.acquireDownload(t.Context(), 1)
+		require.NoError(t, err)
+		defer second()
+		expired, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		_, err = p.acquireDownload(expired, 1)
+		assert.Equal(t, CodeProcessingTimeout, CodeOf(err))
+		assert.Equal(t, 2, p.decoderThreads(3))
+	})
 }
 
 func TestMediaProbeRejectsExternalReferencePlaylists(t *testing.T) {
@@ -490,7 +710,7 @@ func TestDecodedVideoWritePropagatesDiskFull(t *testing.T) {
 	file, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
 	require.NoError(t, err, "Linux ENOSPC test device is required")
 	defer file.Close()
-	input, _, err := parseVideoDataURL("data:video/mp4;base64,YWJj", nil)
+	input, _, err := parseVideoDataURL([]byte("data:video/mp4;base64,YWJj"), nil)
 	require.NoError(t, err)
 	_, err = decodeVideoDataURL(context.Background(), input, file, 3)
 	require.Error(t, err)

@@ -1,8 +1,10 @@
 package middleware
 
 import (
+	"context"
 	"errors"
 	"io"
+	"net/http"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -29,6 +31,16 @@ func AIRouterResponseBudget() gin.HandlerFunc {
 		inspection, err := ai_router.InspectStoredChatRequest(c, storage, snapshot.HasStrictValidation())
 		c.Request.Body = io.NopCloser(storage)
 		if c.Request.URL.Path != "/v1/chat/completions" {
+			return
+		}
+		if ctxErr := c.Request.Context().Err(); ctxErr != nil {
+			// An interrupted inspection must not become a validation error or
+			// continue through distribution with partial routing information.
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				abortWithOpenAiMessage(c, http.StatusRequestTimeout, "request deadline exceeded", "ai_router_request_timeout")
+			} else {
+				abortWithOpenAiMessage(c, 499, "request canceled", "ai_router_request_canceled")
+			}
 			return
 		}
 		if !snapshot.HasStrictValidation() && (err != nil || !ai_router.ShouldUseRouter(c, inspection.Demand.Model, c.Request.URL.Path)) {

@@ -84,7 +84,7 @@ func TestParseVideoDataURL(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			u, size, err := parseVideoDataURL(tt.url, tt.allowedMIME)
+			u, size, err := parseVideoDataURL([]byte(tt.url), tt.allowedMIME)
 			if tt.wantCode != "" {
 				if err == nil {
 					t.Fatalf("expected error code %s, got success", tt.wantCode)
@@ -112,7 +112,7 @@ func TestDecodeVideoDataURL(t *testing.T) {
 	validPayload := "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDE="
 	dataURL := videoDataURL{
 		mime:    "video/mp4",
-		payload: validPayload,
+		payload: []byte(validPayload),
 		padded:  true,
 	}
 

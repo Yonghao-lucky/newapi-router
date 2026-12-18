@@ -1,9 +1,13 @@
 package video_preprocess
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"image"
+	"io"
 	"math"
 	"os"
 	"strings"
@@ -23,6 +27,7 @@ type Options struct {
 	AllowedMIMETypes []string
 	RemoteURL        RemoteURLConfig
 	acquireDownload  func(context.Context) (func(), error)
+	priorVideos      []*ProcessVideoResult
 }
 
 // ProcessVideoInput is the top-level input for ProcessVideo.
@@ -65,10 +70,19 @@ type ProcessVideoResult struct {
 	analysis       *VideoAnalysis
 	selected       []FrameCandidate
 	samplerVersion string
+	inlineDigest   []byte
+	fullQuality    bool
 
 	// limits are the defaults-applied limits this result was produced with, so
 	// a staged export can reuse the exact contract it was probed under.
 	limits MediaLimits
+}
+
+// Reuse only within one request, after both inline inputs independently
+// passed decoding and container validation against the same media limits.
+func (r *ProcessVideoResult) sameInlineVideo(other *ProcessVideoResult) bool {
+	return r.inlineDigest != nil && r.DecodedBytes == other.DecodedBytes &&
+		r.Metadata == other.Metadata && bytes.Equal(r.inlineDigest, other.inlineDigest)
 }
 
 // Cleanup removes all temporary files and directories created for this video.
@@ -132,15 +146,21 @@ func processVideoStage(ctx context.Context, input ProcessVideoInput, opts Option
 
 	// Remote acquisition and Base64 decoding produce the same local input.
 	// The original URL is never passed to a media subprocess.
-	remote := input.Video.inlineMIME == "" && !strings.HasPrefix(input.Video.URL, "data:")
+	remote := input.Video.stream == nil && input.Video.inline == nil && !strings.HasPrefix(input.Video.URL, "data:")
 	var dataURL videoDataURL
 	if !remote {
 		result.SourceType = "data"
 		var decodedSize int64
-		if input.Video.inlineMIME != "" {
-			dataURL, decodedSize, err = parseInlineVideo(input.Video.inlineMIME, input.Video.URL, opts.AllowedMIMETypes)
+		payload := input.Video.inline
+		if payload == nil {
+			payload = []byte(input.Video.URL)
+		}
+		if input.Video.stream != nil {
+			dataURL, err = parseStreamedVideo(input.Video, opts.AllowedMIMETypes)
+		} else if input.Video.inlineMIME != "" {
+			dataURL, decodedSize, err = parseInlineVideo(input.Video.inlineMIME, payload, opts.AllowedMIMETypes)
 		} else {
-			dataURL, decodedSize, err = parseVideoDataURL(input.Video.URL, opts.AllowedMIMETypes)
+			dataURL, decodedSize, err = parseVideoDataURL(payload, opts.AllowedMIMETypes)
 		}
 		if err != nil {
 			return result, err
@@ -181,6 +201,10 @@ func processVideoStage(ctx context.Context, input ProcessVideoInput, opts Option
 			result.Download, err = downloadRemoteVideo(downloadCtx, input.Video.URL, videoFile, limits.MaxDecodedVideoBytes, opts.RemoteURL)
 		}()
 		result.DecodedBytes = result.Download.Bytes
+	} else if opts.priorVideos != nil {
+		digest := sha256.New()
+		result.DecodedBytes, err = decodeVideoDataURL(ctx, dataURL, io.MultiWriter(videoFile, digest), limits.MaxDecodedVideoBytes)
+		result.inlineDigest = digest.Sum(nil)
 	} else {
 		result.DecodedBytes, err = decodeVideoDataURL(ctx, dataURL, videoFile, limits.MaxDecodedVideoBytes)
 	}
@@ -220,6 +244,22 @@ func processVideoStage(ctx context.Context, input ProcessVideoInput, opts Option
 		}
 	}
 
+	// The request's earlier successful probes used these same limits. Match
+	// only complete decoded inline bytes, after this part's own MIME checks.
+	if err := timeoutOrCancel(ctx); err != nil {
+		return result, err
+	}
+	if result.inlineDigest != nil && !export {
+		for _, prior := range opts.priorVideos {
+			if prior.DecodedBytes == result.DecodedBytes && bytes.Equal(prior.inlineDigest, result.inlineDigest) {
+				result.Metadata = prior.Metadata
+				result.analysis = prior.analysis
+				failedStage = false
+				return result, nil
+			}
+		}
+	}
+
 	// Stage 3: Probe with ffprobe
 	probeStart := time.Now()
 	probeCtx, probeCancel := context.WithTimeout(ctx, limits.ProbeTimeout)
@@ -251,7 +291,7 @@ func processVideoStage(ctx context.Context, input ProcessVideoInput, opts Option
 		return result, err
 	}
 
-	if err := exportJobWithTimestamps(ctx, limits, videoPath, timestamps, ws.dir, meta.RotationDegrees, result); err != nil {
+	if err := exportJobWithTimestamps(ctx, limits, timestamps, result, new(image.RGBA)); err != nil {
 		return result, err
 	}
 	result.DurationMillis.Total = time.Since(start).Milliseconds()
@@ -262,7 +302,7 @@ func processVideoStage(ctx context.Context, input ProcessVideoInput, opts Option
 
 // exportJobWithTimestamps runs the batch FFmpeg export with the downgrade
 // ladder and records the frames and their byte sizes onto result.
-func exportJobWithTimestamps(ctx context.Context, limits MediaLimits, videoPath string, timestamps []float64, outputDir string, rotationDegrees int, result *ProcessVideoResult) error {
+func exportJobWithTimestamps(ctx context.Context, limits MediaLimits, timestamps []float64, result *ProcessVideoResult, frame *image.RGBA) error {
 	if err := timeoutOrCancel(ctx); err != nil {
 		return err
 	}
@@ -290,12 +330,12 @@ func exportJobWithTimestamps(ctx context.Context, limits MediaLimits, videoPath 
 	defer exportCancel()
 
 	job := exportJob{
-		videoPath:       videoPath,
+		videoPath:       result.workspace.path("video.bin"),
 		timestamps:      timestamps,
-		outputDir:       outputDir,
+		outputDir:       result.workspace.dir,
 		quality:         limits.JPEGQuality,
 		maxLongSide:     min(limits.MaxLongSide, max(result.Metadata.Width, result.Metadata.Height)),
-		rotationDegrees: rotationDegrees,
+		rotationDegrees: result.Metadata.RotationDegrees,
 		ffmpegThreads:   limits.FFmpegThreads,
 		width:           result.Metadata.Width,
 		height:          result.Metadata.Height,
@@ -303,14 +343,13 @@ func exportJobWithTimestamps(ctx context.Context, limits MediaLimits, videoPath 
 		values:          values,
 	}
 
-	frames, err := attemptExportWithDowngrade(exportCtx, limits.FFmpegPath, job, limits)
+	frames, fullQuality, err := attemptExportWithDowngrade(exportCtx, limits.FFmpegPath, job, limits, frame)
 	if err != nil {
 		return err
 	}
-	if result != nil {
-		result.Frames = frames
-		result.DurationMillis.Export = time.Since(exportStart).Milliseconds()
-	}
+	result.Frames = frames
+	result.fullQuality = fullQuality
+	result.DurationMillis.Export = time.Since(exportStart).Milliseconds()
 	return nil
 }
 

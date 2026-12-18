@@ -16,18 +16,20 @@ func selectAdaptiveFrames(ctx context.Context, analysis *VideoAnalysis, duration
 	}
 	candidates := analysis.Candidates
 	var maxSharpness float64
-	for _, c := range candidates {
-		maxSharpness = max(maxSharpness, c.Sharpness)
+	for i := range candidates {
+		maxSharpness = max(maxSharpness, candidates[i].Sharpness)
 	}
-	eligible := make([]FrameCandidate, 0, len(candidates))
-	for _, c := range candidates {
+	// Keep time order and score order as indices into the same candidates.
+	eligible := make([]int, 0, len(candidates))
+	for i := range candidates {
+		c := &candidates[i]
 		if c.BlackRatio >= cfg.BlackThreshold {
 			continue
 		}
 		if maxSharpness > 1 && c.Sharpness < maxSharpness*0.08 {
 			continue
 		}
-		eligible = append(eligible, c)
+		eligible = append(eligible, i)
 	}
 	if len(eligible) == 0 {
 		return nil, nil
@@ -35,6 +37,8 @@ func selectAdaptiveFrames(ctx context.Context, analysis *VideoAnalysis, duration
 	budget = min(budget, len(eligible))
 	minimum = min(minimum, budget)
 	selected := make([]FrameCandidate, 0, budget)
+	conflicts := make([]candidateConflicts, len(candidates))
+	cfg.MinGapSeconds = max(cfg.MinGapSeconds, 0.000001)
 	// Temporal anchors guarantee representation from the whole clip rather than
 	// allowing one burst of motion to consume the request's entire frame budget.
 	anchors := min(budget, max(minimum, int(math.Ceil(float64(budget)*0.4))))
@@ -48,8 +52,9 @@ func selectAdaptiveFrames(ctx context.Context, analysis *VideoAnalysis, duration
 		}
 		best := -1
 		bestValue := math.Inf(-1)
-		for j, c := range eligible {
-			if !candidateFits(c, selected, cfg, i >= minimum) {
+		for _, j := range eligible {
+			c := &candidates[j]
+			if !conflicts[j].fits(c, selected, &cfg, i >= minimum) {
 				continue
 			}
 			value := c.Value - cfg.TemporalWeight*math.Abs(c.Timestamp-target)/max(duration/float64(anchors), 0.001)
@@ -58,67 +63,72 @@ func selectAdaptiveFrames(ctx context.Context, analysis *VideoAnalysis, duration
 			}
 		}
 		if best >= 0 {
-			anchor := eligible[best]
+			anchor := candidates[best]
 			anchor.Value += cfg.TemporalWeight
 			selected = append(selected, anchor)
 		}
 	}
 	ranked := slices.Clone(eligible)
-	slices.SortStableFunc(ranked, func(a, b FrameCandidate) int {
-		if a.Value > b.Value {
+	slices.SortStableFunc(ranked, func(a, b int) int {
+		if candidates[a].Value > candidates[b].Value {
 			return -1
 		}
-		if a.Value < b.Value {
+		if candidates[a].Value < candidates[b].Value {
 			return 1
 		}
 		return 0
 	})
 	changes := max(1, int(math.Ceil(float64(budget)*0.4)))
-	for _, c := range ranked {
+	for _, i := range ranked {
 		if len(selected) >= budget || changes == 0 {
 			break
 		}
-		if !candidateFits(c, selected, cfg, true) {
+		if !conflicts[i].fits(&candidates[i], selected, &cfg, true) {
 			continue
 		}
-		selected = append(selected, c)
+		selected = append(selected, candidates[i])
 		changes--
 	}
 	// Preserve context on both sides of the strongest event. A neighbour must
 	// still be distinct, clear, non-black and separated by the configured gap.
-	for _, event := range ranked[:min(len(ranked), budget)] {
+	for _, eventIndex := range ranked[:budget] {
+		if len(selected) >= budget {
+			break
+		}
 		if err := timeoutOrCancel(ctx); err != nil {
 			return nil, err
 		}
+		event := &candidates[eventIndex]
 		if event.Scene+event.Motion < 0.05 {
 			continue
 		}
 		for _, direction := range []float64{-1, 1} {
+			if len(selected) >= budget {
+				break
+			}
 			best := -1
 			distance := math.Inf(1)
-			for i, c := range eligible {
+			for _, i := range eligible {
+				c := &candidates[i]
 				delta := (c.Timestamp - event.Timestamp) * direction
-				if delta <= 0 || delta >= distance || !candidateFits(c, selected, cfg, true) {
+				if delta <= 0 || delta >= distance || !conflicts[i].fits(c, selected, &cfg, true) {
 					continue
 				}
 				best, distance = i, delta
 			}
-			if best >= 0 && len(selected) < budget {
-				selected = append(selected, eligible[best])
+			if best >= 0 {
+				selected = append(selected, candidates[best])
 			}
-		}
-		if len(selected) >= budget {
-			break
 		}
 	}
 	// Fill unused capacity only with distinct content. A static clip keeps its
 	// minimum temporal anchors instead of manufacturing many duplicate frames.
-	for _, c := range ranked {
+	for _, i := range ranked {
 		if len(selected) >= budget {
 			break
 		}
-		if candidateFits(c, selected, cfg, true) {
-			selected = append(selected, c)
+		if conflicts[i].fits(&candidates[i], selected, &cfg, true) {
+			selected = append(selected, candidates[i])
 		}
 	}
 	slices.SortFunc(selected, func(a, b FrameCandidate) int {
@@ -136,15 +146,33 @@ func selectAdaptiveFrames(ctx context.Context, analysis *VideoAnalysis, duration
 	return selected, nil
 }
 
-func candidateFits(candidate FrameCandidate, selected []FrameCandidate, cfg AnalysisConfig, deduplicate bool) bool {
-	for _, other := range selected {
-		if math.Abs(candidate.Timestamp-other.Timestamp) < max(cfg.MinGapSeconds, 0.000001) {
+// The selection only grows until its final sort. Each candidate therefore
+// needs to check each selected frame at most once across all phases.
+type candidateConflicts struct {
+	checked             int
+	tooClose, duplicate bool
+}
+
+func (s *candidateConflicts) fits(candidate *FrameCandidate, selected []FrameCandidate, cfg *AnalysisConfig, deduplicate bool) bool {
+	if s.tooClose || (deduplicate && s.duplicate) {
+		return false
+	}
+	for i := s.checked; i < len(selected); i++ {
+		other := &selected[i]
+		if math.Abs(candidate.Timestamp-other.Timestamp) < cfg.MinGapSeconds {
+			s.tooClose = true
 			return false
 		}
-		if deduplicate && duplicateCandidate(candidate, other, cfg.DuplicateThreshold) {
-			return false
+		// Minimum anchors permit duplicates, but subsequent selections
+		// must still honour duplicates found during that phase.
+		if !s.duplicate && duplicateCandidate(*candidate, *other, cfg.DuplicateThreshold) {
+			s.duplicate = true
+			if deduplicate {
+				return false
+			}
 		}
 	}
+	s.checked = len(selected)
 	return true
 }
 
@@ -162,6 +190,11 @@ func selectUniformCandidates(candidates []FrameCandidate, duration float64, budg
 		for j := next + 1; j <= last; j++ {
 			if math.Abs(candidates[j].Timestamp-target) < math.Abs(candidates[best].Timestamp-target) {
 				best = j
+			}
+			// Validated source timestamps are monotone. Once we reach the
+			// target, later frames cannot be closer or win a tie.
+			if candidates[j].Timestamp >= target {
+				break
 			}
 		}
 		candidate := candidates[best]

@@ -1,6 +1,7 @@
 package video_preprocess
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -32,10 +34,10 @@ type exportJob struct {
 }
 
 // exportFrames decodes once in timestamp order. FFmpeg only emits bounded raw
-// RGB frames; Go writes JPEG quality 0–100 directly to private, byte-limited
+// RGBA frames; Go writes JPEG quality 0–100 directly to private, byte-limited
 // files, so neither qscale semantics nor encoder-created file modes can differ
 // from the administrator's contract.
-func exportFrames(ctx context.Context, ffmpegPath string, job exportJob, limits MediaLimits) ([]ExportedFrame, error) {
+func exportFrames(ctx context.Context, ffmpegPath string, job exportJob, limits MediaLimits, frame *image.RGBA) ([]ExportedFrame, error) {
 	if err := timeoutOrCancel(ctx); err != nil {
 		return nil, err
 	}
@@ -62,7 +64,7 @@ func exportFrames(ctx context.Context, ffmpegPath string, job exportJob, limits 
 			fmt.Fprintf(&selection, "eq(selected_n\\,%d)*gte(t\\,%.9f)", i, ts)
 		}
 	}
-	filter := fmt.Sprintf("setpts=PTS-STARTPTS,select=%s,scale=%d:%d,format=rgb24", selection.String(), width, height)
+	filter := fmt.Sprintf("setpts=PTS-STARTPTS,select=%s,scale=%d:%d,format=rgba", selection.String(), width, height)
 	args := []string{"-nostdin", "-hide_banner", "-v", "error"}
 	args = append(args, localVideoSafetyArgs(job.videoPath)...)
 	args = append(args,
@@ -70,7 +72,7 @@ func exportFrames(ctx context.Context, ffmpegPath string, job exportJob, limits 
 		"-max_pixels", strconv.FormatInt(limits.MaxPixels, 10), "-max_alloc", "268435456", "-err_detect", "explode",
 		"-i", job.videoPath, "-map", "0:v:0", "-an", "-sn", "-dn",
 		"-vf", filter, "-fps_mode", "passthrough", "-frames:v", strconv.Itoa(len(job.timestamps)),
-		"-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1")
+		"-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1")
 	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
@@ -84,22 +86,58 @@ func exportFrames(ctx context.Context, ffmpegPath string, job exportJob, limits 
 	if err = cmd.Start(); err != nil {
 		return nil, mediaCommandError(CodeExportFailed, err, "")
 	}
+	defer reapMediaCommand(cmd)
 	if limits.processChanged != nil {
 		limits.processChanged(1)
 		defer limits.processChanged(-1)
 	}
-	rgb := make([]byte, width*height*3)
-	frame := image.NewRGBA(image.Rect(0, 0, width, height))
-	frames := make([]ExportedFrame, 0, len(job.timestamps))
+	// Exports and retries run sequentially within one request. Reuse
+	// capacity across aspect ratios. ReadFull overwrites every pixel.
+	if cap(frame.Pix)/4/width < height {
+		*frame = *image.NewRGBA(image.Rect(0, 0, width, height))
+	} else {
+		frame.Rect = image.Rect(0, 0, width, height)
+		frame.Stride = width * 4
+		frame.Pix = frame.Pix[:frame.Stride*height]
+	}
+	frames := make([]ExportedFrame, len(job.timestamps))
 	var total int64
+	var writer imageBudgetWriter
+	buffered := bufio.NewWriterSize(&writer, 32<<10)
+	// At the final resolution, an exact PTS identifies the same decoded
+	// frame even when other frames are omitted. Only this case permits
+	// dropping frames without running the decoder again.
+	var remaining []int
+	var thumbnail bytes.Buffer
+	if job.canDropInPlace() {
+		remaining = make([]int, len(frames))
+		for i := range remaining {
+			remaining[i] = i
+		}
+	}
 	for i, ts := range job.timestamps {
-		_, err = io.ReadFull(stdout, rgb)
+		_, err = io.ReadFull(stdout, frame.Pix)
 		if err != nil {
 			break
 		}
-		for p := range width * height {
-			copy(frame.Pix[p*4:p*4+3], rgb[p*3:p*3+3])
-			frame.Pix[p*4+3] = 255
+		if remaining != nil {
+			if !slices.Contains(remaining, i) {
+				continue
+			}
+			// Only one thumbnail (long side <= 256) is buffered. Free
+			// lower-priority files before writing any bytes over budget.
+			thumbnail.Reset()
+			buffered.Reset(&thumbnail)
+			if err = jpeg.Encode(buffered, frame, &jpeg.Options{Quality: job.quality}); err != nil {
+				break
+			}
+			remaining, total, err = job.fitThumbnail(remaining, frames, i, total, limits.MaxTotalImageBytes-int64(thumbnail.Len()))
+			if err != nil {
+				break
+			}
+			if !slices.Contains(remaining, i) {
+				continue
+			}
 		}
 		path := filepath.Join(job.outputDir, fmt.Sprintf("frame_%04d.jpg", i))
 		var file *os.File
@@ -108,8 +146,13 @@ func exportFrames(ctx context.Context, ffmpegPath string, job exportJob, limits 
 			err = wrapError(CodeStorageFailed, "failed to create exported frame", err)
 			break
 		}
-		writer := &imageBudgetWriter{ctx: ctx, writer: file, remaining: limits.MaxTotalImageBytes - total}
-		err = jpeg.Encode(writer, frame, &jpeg.Options{Quality: job.quality})
+		writer = imageBudgetWriter{ctx: ctx, writer: file, remaining: limits.MaxTotalImageBytes - total}
+		if remaining != nil {
+			_, err = writer.Write(thumbnail.Bytes())
+		} else {
+			buffered.Reset(&writer)
+			err = jpeg.Encode(buffered, frame, &jpeg.Options{Quality: job.quality})
+		}
 		closeErr := file.Close()
 		if err != nil {
 			if CodeOf(err) == "" {
@@ -122,7 +165,7 @@ func exportFrames(ctx context.Context, ffmpegPath string, job exportJob, limits 
 			break
 		}
 		total += writer.written
-		frames = append(frames, ExportedFrame{TimestampSeconds: ts, Path: path, Bytes: writer.written})
+		frames[i] = ExportedFrame{TimestampSeconds: ts, Path: path, Bytes: writer.written}
 	}
 	if err != nil {
 		_ = cmd.Cancel()
@@ -137,10 +180,52 @@ func exportFrames(ctx context.Context, ffmpegPath string, job exportJob, limits 
 	if waitErr != nil {
 		return nil, mediaCommandError(CodeExportFailed, waitErr, stderr.String())
 	}
-	if err != nil || len(frames) != len(job.timestamps) {
+	if err != nil {
 		return nil, newError(CodeUnsupportedFormat, "video did not contain all selected frames")
 	}
+	if remaining != nil {
+		for dst, src := range remaining {
+			frames[dst] = frames[src]
+		}
+		frames = frames[:len(remaining)]
+	}
 	return frames, nil
+}
+
+func (job exportJob) canDropInPlace() bool {
+	return job.quality <= 40 && job.maxLongSide <= minExportLongSide &&
+		len(job.values) == len(job.timestamps) && len(job.timestamps) > max(1, job.minimumFrames)
+}
+
+// The drop order depends only on importance, never on the size of a JPEG.
+// Every overflowing prefix requires the same removals as the complete clip.
+// The next frame may itself be discarded, or a future frame may be
+// excluded before it reaches the encoder. Never go below minimum coverage.
+func (job exportJob) fitThumbnail(remaining []int, frames []ExportedFrame, current int, total, available int64) ([]int, int64, error) {
+	for total > available {
+		if len(remaining) <= max(1, job.minimumFrames) {
+			return nil, total, newError(CodeOutputTooLarge, "exported frames exceed the output byte budget")
+		}
+		// Preserve the previous downgrade ladder's middle-frame tie break.
+		drop := len(remaining) / 2
+		for i, index := range remaining {
+			if job.values[index].Value < job.values[remaining[drop]].Value {
+				drop = i
+			}
+		}
+		index := remaining[drop]
+		remaining = slices.Delete(remaining, drop, drop+1)
+		if index == current {
+			break
+		}
+		if index < current {
+			if err := os.Remove(frames[index].Path); err != nil {
+				return nil, total, wrapError(CodeStorageFailed, "failed to remove an exported frame", err)
+			}
+			total -= frames[index].Bytes
+		}
+	}
+	return remaining, total, nil
 }
 
 // imageBudgetWriter refuses before writing beyond the output allowance.
@@ -163,43 +248,38 @@ func (w *imageBudgetWriter) Write(data []byte) (int, error) {
 	return n, err
 }
 
-func attemptExportWithDowngrade(ctx context.Context, ffmpegPath string, job exportJob, limits MediaLimits) ([]ExportedFrame, error) {
-	original := job
+// A later occurrence of the same media can reuse the JPEGs only if this
+// export kept the original dimensions, quality and entire selection.
+func attemptExportWithDowngrade(ctx context.Context, ffmpegPath string, job exportJob, limits MediaLimits, frame *image.RGBA) ([]ExportedFrame, bool, error) {
+	first := true
 	for {
-		frames, err := exportFrames(ctx, ffmpegPath, job, limits)
+		frames, err := exportFrames(ctx, ffmpegPath, job, limits, frame)
 		if err == nil {
-			return frames, nil
+			return frames, first && len(frames) == len(job.timestamps), nil
 		}
+		first = false
 		// Remove partial output before retrying, so degradation never accumulates
 		// abandoned files beyond the request's disk reservation.
-		for i := range len(original.timestamps) {
+		for i := range len(job.timestamps) {
 			_ = os.Remove(filepath.Join(job.outputDir, fmt.Sprintf("frame_%04d.jpg", i)))
 		}
-		if CodeOf(err) != CodeOutputTooLarge {
-			return nil, err
+		if CodeOf(err) != CodeOutputTooLarge || job.canDropInPlace() {
+			return nil, false, err
 		}
 		if job.quality > 40 {
 			job.quality = max(40, job.quality-15)
 			continue
 		}
-		if job.maxLongSide > 256 {
-			job.maxLongSide = max(256, job.maxLongSide*3/4)
+		if job.maxLongSide > minExportLongSide {
+			job.maxLongSide = max(minExportLongSide, job.maxLongSide*3/4)
 			continue
 		}
 		if len(job.timestamps) <= max(1, job.minimumFrames) {
-			return nil, err
+			return nil, false, err
 		}
-		// Adaptive frames carry their importance, including temporal anchors.
-		// Uniform fallback preserves its coverage by removing an interior frame.
+		// Standalone uniform sampling uses selected_n, so removing a
+		// timestamp can change which source frame a later timestamp matches.
 		drop := len(job.timestamps) / 2
-		if len(job.values) == len(job.timestamps) {
-			for i := range job.values {
-				if job.values[i].Value < job.values[drop].Value {
-					drop = i
-				}
-			}
-			job.values = append(job.values[:drop:drop], job.values[drop+1:]...)
-		}
 		job.timestamps = append(job.timestamps[:drop:drop], job.timestamps[drop+1:]...)
 	}
 }

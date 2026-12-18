@@ -1,10 +1,13 @@
 package video_preprocess
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image"
 	"io"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +18,6 @@ import (
 	"github.com/QuantumNous/new-api/service/ai_router"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 // processorVersion identifies the sampler integration that produced a
@@ -47,14 +49,11 @@ type Processor struct {
 	activeFFmpeg  atomic.Int64
 	activeFFprobe atomic.Int64
 
-	// liveWorkspaces are the retained per-video workspaces of requests in
-	// flight, guarded by mu. They drive the temp storage gauge.
-	mu                   sync.Mutex
-	liveWorkspaces       map[*workspace]struct{}
 	resourceMu           sync.Mutex
 	reservedStorageBytes int64
 	downloadMu           sync.Mutex
 	activeDownloads      int
+	downloadJobs         atomic.Int64 // waiting for a slot or actively downloading
 	downloadChanged      chan struct{}
 }
 
@@ -70,8 +69,6 @@ func NewProcessor(cfg EngineConfig) (*Processor, error) {
 	p := &Processor{queue: queue}
 	p.cfg.Store(&cfg)
 	p.configAppliedAt.Store(time.Now().Unix())
-	p.liveWorkspaces = make(map[*workspace]struct{})
-	p.publishMediaCounters()
 	return p, nil
 }
 
@@ -87,7 +84,6 @@ func (p *Processor) SetConfig(cfg EngineConfig) error {
 		p.configAppliedAt.Store(time.Now().Unix())
 	}
 	p.cfg.Store(&cfg)
-	p.publishMediaCounters()
 	return nil
 }
 
@@ -106,23 +102,6 @@ func (p *Processor) Snapshot() RuntimeSnapshot {
 }
 
 func (p *Processor) Enabled() bool { return p.config().Enabled }
-
-// publishMediaCounters pushes the media layer's real-time counters into the
-// queue so a snapshot is one consistent view.
-func (p *Processor) publishMediaCounters() {
-	p.queue.SetActiveFFmpeg(int(p.activeFFmpeg.Load()))
-	p.queue.SetTempStorageBytes(p.tempStorageBytes())
-}
-
-// tempStorageBytes sums the size of every file in the workspaces this
-// processor's requests currently retain. Workspaces the process no longer
-// holds are invisible to it — either their request cleaned them up, or the
-// stale sweep removed them — so the gauge returns to zero with the work.
-func (p *Processor) tempStorageBytes() int64 {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.tempStorageBytesLocked()
-}
 
 // ProcessInput is everything one request hands to the processor. Either a Gin
 // context (the middleware path) or an explicit body (tests and callers without
@@ -227,6 +206,9 @@ type ProcessResult struct {
 	// workspaces are the per-video retained results. Frames are encoded into
 	// the rewritten body at handoff time, so Cleanup is safe on every path.
 	workspaces []*ProcessVideoResult
+	// Only completed files contribute to the queue gauge. An in-progress
+	// write is covered by the request's separate disk reservation.
+	retainedBytes int64
 }
 
 // Cleanup releases every temporary resource the result owns. It is idempotent.
@@ -243,13 +225,6 @@ func (r *ProcessResult) Cleanup() {
 // RewrittenBody returns the rewritten request body. It is valid after a
 // successful Process regardless of whether the body was installed.
 func (r *ProcessResult) RewrittenBody() []byte { return r.rewrittenBody }
-
-// probedVideo is one video that decoded and probed successfully and whose
-// workspace is retained for the export pass.
-type probedVideo struct {
-	index  int
-	result *ProcessVideoResult
-}
 
 // Process runs the whole pipeline for one request:
 //
@@ -313,9 +288,11 @@ func (p *Processor) Process(ctx context.Context, input ProcessInput) (out *Proce
 			if err != nil {
 				return nil, wrapError(CodeInvalidRequest, "failed to inspect request", err)
 			}
-			observed, scanErr := ai_router.InspectChatRequest(reader)
+			observed, scanErr := ai_router.InspectChatRequestWithContext(ctx, reader)
 			_ = reader.Close()
-			if scanErr != nil {
+			// Keep counts observed before cancellation for the ordinary
+			// completion record, without admitting an incomplete request.
+			if scanErr != nil && timeoutOrCancel(ctx) == nil {
 				return nil, wrapError(CodeInvalidRequest, "invalid chat request", scanErr)
 			}
 			inspection = &observed
@@ -323,9 +300,17 @@ func (p *Processor) Process(ctx context.Context, input ProcessInput) (out *Proce
 		videoCount, existingImages = inspection.VideoCount, inspection.ExistingImages
 		modality = inspection.Demand.Modality
 	} else {
+		reader, err := storage.NewReader()
+		if err != nil {
+			return nil, wrapError(CodeInvalidRequest, "failed to inspect request", err)
+		}
 		var modelName string
-		layout, modelName, err = scanNativeRequest(storage, input.Format, cfg)
+		layout, modelName, err = scanVideoRequest(ctx, reader, int(storage.Size()), input.Format, cfg)
+		_ = reader.Close()
 		if err != nil || (modelInBody && modelName == "") {
+			if ctxErr := timeoutOrCancel(ctx); ctxErr != nil {
+				return nil, ctxErr
+			}
 			return nil, newError(CodeInvalidRequest, "invalid video request")
 		}
 		if modelInBody {
@@ -340,6 +325,9 @@ func (p *Processor) Process(ctx context.Context, input ProcessInput) (out *Proce
 		}
 	}
 	if videoCount == 0 {
+		if ctxErr := timeoutOrCancel(ctx); ctxErr != nil {
+			return nil, ctxErr
+		}
 		// A text or image-only request is not an error — it is exactly the
 		// traffic video preprocessing must leave alone. The caller routes it
 		// as usual; the BodyStorage keeps replaying the original body.
@@ -360,6 +348,9 @@ func (p *Processor) Process(ctx context.Context, input ProcessInput) (out *Proce
 		p.recordCompletion(cfg, input, result, processErr)
 	}()
 
+	if ctx != nil && ctx.Err() != nil {
+		return nil, contextFailure(ctx.Err())
+	}
 	// Request-level input limits before queueing.
 	if max := cfg.MaxVideosPerRequest; max > 0 && result.VideoCount > max {
 		return nil, newError(CodeTooLarge,
@@ -373,66 +364,90 @@ func (p *Processor) Process(ctx context.Context, input ProcessInput) (out *Proce
 	if cfg.Rewrite.MaxImagesPerRequest-result.ExistingImages-cfg.ReserveImageSlots < result.VideoCount*cfg.Media.MinFramesPerVideo {
 		return nil, newError(CodeImageLimitExceeded, "request does not leave the minimum image allowance for each video")
 	}
-	if err := p.spoolVideoBody(ctx, cfg, storage); err != nil {
-		return nil, err
+	// If a large memory body can run immediately, keep its existing bytes.
+	// Only parked bodies need to leave memory. Disk-backed bodies still move
+	// into the private workspace so the general cache janitor cannot evict them.
+	req := AcquireRequest{
+		RequestID: requestIDOf(ginCtx),
+		UserID:    input.UserID,
+		Model:     input.Model,
+		BodyBytes: storage.Size(),
 	}
 	if ginCtx != nil {
 		ginCtx.Set(common.KeyRequestBody, nil)
 		ginCtx.Request.Body = io.NopCloser(storage)
 		ginCtx.Request.GetBody = storage.NewReader
 	}
-
-	// Stage 2: admission. The queue parks metadata and the body handle only;
-	// the full body is never copied into the queue. Materialization for the
-	// rewrite happens after admission, from the caller's own body bytes.
+	needsDiskMove := storage.IsDisk()
+	var prepare func(context.Context) error
+	if needsDiskMove || storage.Size() >= videoBodyMemoryLimit {
+		prepare = func(waitCtx context.Context) error {
+			if err := p.spoolVideoBody(waitCtx, cfg, storage); err != nil {
+				return err
+			}
+			needsDiskMove = false
+			return nil
+		}
+	}
 	queueStart := time.Now()
-	lease, admitErr := p.queue.Acquire(ctx, AcquireRequest{
-		RequestID: requestIDOf(ginCtx),
-		UserID:    input.UserID,
-		Model:     input.Model,
-		BodyBytes: storage.Size(),
-	}, storage)
+	lease, err := p.queue.acquirePrepared(ctx, req, storage, prepare)
 	result.QueueMS = time.Since(queueStart).Milliseconds()
-	if admitErr != nil {
-		return nil, admitErr
+	if err != nil {
+		return nil, err
 	}
 
-	// The queue slot is released exactly once, here, on every path after a
-	// successful Acquire. Execute is the only thing that runs stages. A failed
-	// request also drops every workspace it created: a half-processed request
-	// never keeps media on disk.
-	failed := true
-	defer func() {
-		if failed {
-			p.releaseResult(result)
-			p.queue.Release(lease, contextFailure(ctxErrOr(ctx)))
-		}
-	}()
-
-	// Stages 3..6 run under the lease via Execute, which classifies stage
-	// failures, enforces the snapshotted job timeout and contains panics.
+	// Execute owns the lease. Keep files and the disk reservation through
+	// installation, and release them on every exit, including stage errors.
 	var rewriteResult *RewriteResult
-	var body []byte
+	var body admittedBody
+	var file io.ReadCloser
 	var releaseStorage func()
-	defer func() {
+	cleanup := func() {
+		if file != nil {
+			_ = file.Close()
+		}
+		result.Cleanup()
+		p.queue.tempStorageBytes.Add(-result.retainedBytes)
 		if releaseStorage != nil {
 			releaseStorage()
 		}
-	}()
-	execErr := p.queue.Execute(ctx, lease, func(stageCtx context.Context, stage JobStage) error {
+	}
+	execErr := p.queue.execute(ctx, lease, func(stageCtx context.Context, stage JobStage) error {
 		switch stage {
 		case JobStageDecoding:
-			body, err = storage.Bytes()
-			if err != nil {
-				return wrapError(CodeInvalidRequest, "failed to read admitted request", err)
-			}
-			if layout == nil {
-				layout, err = ScanChatRequest(body)
-				if err != nil {
+			// Immediate disk admissions skipped waiting preparation. Move
+			// their files under the job deadline and cleanup guarantee.
+			if needsDiskMove {
+				if err := p.spoolVideoBody(stageCtx, cfg, storage); err != nil {
 					return err
 				}
 			}
-			if len(body) != layout.bodyBytes || len(layout.Videos) != videoCount || layout.ExistingImages != existingImages {
+			// Read an admitted spool by byte range. The original storage stays
+			// replayable, including when decoding or installation fails.
+			file, err = storage.NewReader()
+			if err != nil {
+				return wrapError(CodeStorageFailed, "failed to open admitted request", err)
+			}
+			source, ok := file.(io.ReaderAt)
+			if !ok {
+				data, err := storage.Bytes()
+				if err != nil {
+					return wrapError(CodeInvalidRequest, "failed to read admitted request", err)
+				}
+				if int64(len(data)) != storage.Size() {
+					return newError(CodeInvalidRequest, "admitted request size changed")
+				}
+				source = bytes.NewReader(data)
+				body.memory = data
+			}
+			body.SectionReader = io.NewSectionReader(source, 0, storage.Size())
+			if layout == nil {
+				layout, _, err = scanVideoRequest(stageCtx, body, int(body.Size()), types.RelayFormatOpenAI, cfg)
+				if err != nil {
+					return wrapError(CodeRewriteFailed, "invalid chat video layout", err)
+				}
+			}
+			if int(body.Size()) != layout.bodyBytes || len(layout.Videos) != videoCount || layout.ExistingImages != existingImages {
 				return newError(CodeInvalidRequest, "request media does not match admission scan")
 			}
 			// A remote URL's body size says nothing about its media size. Reserve
@@ -445,67 +460,40 @@ func (p *Processor) Process(ctx context.Context, input ProcessInput) (out *Proce
 					mediaReservation += cfg.Media.MaxDecodedVideoBytes
 				}
 			}
-			releaseStorage, err = p.reserveStorage(cfg, mediaReservation+cfg.Rewrite.MaxOutputImageBytes+cfg.Rewrite.MaxRewrittenBodyBytes)
+			releaseStorage, err = p.reserveStorage(stageCtx, cfg, mediaReservation+cfg.Rewrite.MaxOutputImageBytes+cfg.Rewrite.MaxRewrittenBodyBytes)
 			return err
 		case JobStageExporting:
-			if err := p.processVideos(stageCtx, cfg, layout, body, result); err != nil {
-				return err
-			}
-			return nil
+			return p.processVideos(stageCtx, cfg, layout, body, result)
 		case JobStageRewriting:
 			rewriteStart := time.Now()
-			rewrite, err := p.rewriteStage(stageCtx, cfg, layout, body, result)
+			rewrite, err := p.rewriteStage(stageCtx, cfg, layout, body.SectionReader, result)
 			result.RewriteMS = time.Since(rewriteStart).Milliseconds()
 			if err != nil {
 				return err
 			}
 			rewriteResult = rewrite
 			return nil
+		case JobStageHandoff:
+			// Install only after the complete rewrite has passed every check.
+			if ginCtx != nil {
+				if _, err := InstallRewrittenBody(ginCtx, rewriteResult.Body); err != nil {
+					return err
+				}
+				result.Installed = true
+			}
+			result.rewrittenBody = rewriteResult.Body
+			result.RewrittenBodyBytes = rewriteResult.RewrittenBodyBytes
+			return nil
 		default:
 			// Per-video decode, probe, analysis and selection run inside
 			// processVideos and record their own measured stage durations.
 			return nil
 		}
-	})
+	}, cleanup)
 	if execErr != nil {
 		return nil, execErr
 	}
-	if rewriteResult == nil {
-		return nil, &StageError{Code: CodeProcessingFailed, Stage: JobStageRewriting, Message: "rewrite produced no result"}
-	}
-
-	// Stage 7: install. Building and validating the new storage happens before
-	// the swap, so a failure here leaves the original body replayable.
-	if ginCtx != nil {
-		if _, err := InstallRewrittenBody(ginCtx, rewriteResult.Body); err != nil {
-			return nil, err
-		}
-		result.Installed = true
-	}
-	result.rewrittenBody = rewriteResult.Body
-	result.RewrittenBodyBytes = rewriteResult.RewrittenBodyBytes
-	result.TotalMS = time.Since(start).Milliseconds()
-
-	// The frames are encoded into the rewritten body now, so the workspaces
-	// leave the live set here rather than at the caller's Cleanup. The
-	// caller-facing Cleanup stays for direct-engine callers and belt-and-suspenders.
-	p.releaseResult(result)
-
-	failed = false
 	return result, nil
-}
-
-// releaseResult removes every workspace a result holds and drops them from the
-// live set. It is idempotent: Cleanup is, and so is the map delete.
-func (p *Processor) releaseResult(result *ProcessResult) {
-	if result == nil {
-		return
-	}
-	for _, ws := range result.workspaces {
-		p.trackWorkspace(ws.workspace, false)
-		_ = ws.Cleanup()
-	}
-	result.workspaces = nil
 }
 
 // bypassResult builds the result for a request video preprocessing did not
@@ -518,22 +506,25 @@ func bypassResult(reason string) *ProcessResult {
 // processVideos probes every video, allocates the multi-video frame budget and
 // exports the frames. Any video failure aborts the whole request: partial
 // results are cleaned up and never rewritten into a half-processed request.
-func (p *Processor) processVideos(stageCtx context.Context, cfg EngineConfig, layout *RequestLayout, body []byte, result *ProcessResult) error {
+func (p *Processor) processVideos(stageCtx context.Context, cfg EngineConfig, layout *RequestLayout, body admittedBody, result *ProcessResult) error {
 	// Decode + probe pass. The decoded video stays in its workspace so the
 	// export pass never re-decodes.
-	probed := make([]probedVideo, 0, len(layout.Videos))
-	var probeErr error
+	result.workspaces = make([]*ProcessVideoResult, 0, len(layout.Videos))
 	for _, part := range layout.Videos {
-		payload := extractVideoPayload(body, part)
-		if payload == "" {
-			probeErr = newError(CodeInvalidDataURL,
-				"video "+fmt.Sprint(part.Index)+" has no readable payload")
-			break
+		video, err := videoFromPart(body, part, cfg.RemoteURL.Enabled)
+		if err != nil {
+			return err
 		}
-		video := VideoInput{URL: payload, Index: part.Index, inlineMIME: part.inlineMIME}
+		// A non-nil slice enables hashing from the first input, even when
+		// it is still empty. Single-video requests never need a digest.
+		var priorVideos []*ProcessVideoResult
+		if len(layout.Videos) > 1 {
+			priorVideos = result.workspaces
+		}
 		vr, err := processVideoStage(stageCtx, ProcessVideoInput{Video: video}, Options{
 			Limits: cfg.Media, AllowedMIMETypes: cfg.AllowedMIMETypes, RemoteURL: cfg.RemoteURL,
 			acquireDownload: func(ctx context.Context) (func(), error) { return p.acquireDownload(ctx, cfg.RemoteURL.MaxDownloads) },
+			priorVideos:     priorVideos,
 		}, false)
 		if vr != nil {
 			result.DecodeMS += vr.DurationMillis.Decode
@@ -546,62 +537,59 @@ func (p *Processor) processVideos(stageCtx context.Context, cfg EngineConfig, la
 			})
 		}
 		if err != nil {
-			probeErr = err
-			break
+			return err
 		}
 
-		p.trackWorkspace(vr.workspace, true)
-		probed = append(probed, probedVideo{index: part.Index, result: vr})
+		result.workspaces = append(result.workspaces, vr)
+		result.retainedBytes += vr.DecodedBytes
+		p.queue.tempStorageBytes.Add(vr.DecodedBytes)
+		// The analysis pass finishes before any selection. Its candidates
+		// are read-only, while each occurrence gets its own frame budget.
+		if vr.analysis != nil {
+			continue
+		}
 		analyzeStart := time.Now()
+		vr.limits.FFmpegThreads = p.decoderThreads(cfg.Media.FFmpegThreads)
 		vr.analysis, err = analyzeVideo(stageCtx, vr, cfg.Analysis)
 		result.AnalyzeMS += time.Since(analyzeStart).Milliseconds()
 		if err != nil {
-			probeErr = err
-			break
+			return err
 		}
 	}
-	if probeErr != nil {
-		cleanupProbed(p, probed)
-		return probeErr
-	}
-
 	// Multi-video frame budget over the whole request.
-	inputs := make([]VideoBudgetInput, len(probed))
-	for i, v := range probed {
+	inputs := make([]VideoBudgetInput, len(result.workspaces))
+	for i, v := range result.workspaces {
 		ceiling := cfg.DefaultMaxFrames
-		if v.result.analysis.Complexity > 1.5 {
+		if v.analysis.Complexity > 1.5 {
 			ceiling = cfg.HighDetailMaxFrames
 		}
-		inputs[i] = VideoBudgetInput{VideoIndex: v.index, DurationSeconds: v.result.Metadata.DurationSeconds, Complexity: v.result.analysis.Complexity, MaxFrames: ceiling}
+		inputs[i] = VideoBudgetInput{VideoIndex: v.VideoIndex, DurationSeconds: v.Metadata.DurationSeconds, Complexity: v.analysis.Complexity, MaxFrames: ceiling}
 	}
 	available := cfg.Rewrite.MaxImagesPerRequest - result.ExistingImages - cfg.ReserveImageSlots
 	budget, err := allocateFrameBudget(available, cfg.Media.MinFramesPerVideo, cfg.DefaultMaxFrames, inputs)
 	if err != nil {
-		cleanupProbed(p, probed)
 		return err
 	}
 
 	// Reserve JSON/Base64 overhead first. All videos share one output allowance;
 	// no video can consume bytes reserved for its siblings' minimum coverage.
-	preserved := int64(len(body))
+	preserved := body.Size()
 	for _, part := range layout.Videos {
 		preserved -= int64(part.length)
 	}
-	bodyAllowance := cfg.Rewrite.MaxRewrittenBodyBytes - preserved - int64(len(probed)*256+budget.TotalFrames*256)
+	bodyAllowance := cfg.Rewrite.MaxRewrittenBodyBytes - preserved - int64(len(result.workspaces)*256+budget.TotalFrames*256)
 	remainingBytes := min(cfg.Rewrite.MaxOutputImageBytes, bodyAllowance*3/4)
 	if remainingBytes <= 0 {
-		cleanupProbed(p, probed)
 		return newError(CodeOutputTooLarge, "request leaves no space for video frames")
 	}
 	remainingFrames := budget.TotalFrames
 	fallbackCount := 0
-	for i, v := range probed {
-		kept := v.result
+	var frameBuffer image.RGBA
+	for i, kept := range result.workspaces {
 		frames := budget.Videos[i].Frames
 		selectStart := time.Now()
 		kept.selected, err = selectAdaptiveFrames(stageCtx, kept.analysis, kept.Metadata.DurationSeconds, frames, cfg.Media.MinFramesPerVideo, cfg.Analysis)
 		if err != nil {
-			cleanupProbed(p, probed)
 			return err
 		}
 		if len(kept.selected) == 0 {
@@ -615,23 +603,41 @@ func (p *Processor) processVideos(stageCtx context.Context, cfg EngineConfig, la
 		} else {
 			kept.samplerVersion = processorVersion
 		}
+		kept.analysis = nil // selected frames own their scores and exact PTS
 		timestamps := make([]float64, 0, len(kept.selected))
 		for _, candidate := range kept.selected {
 			timestamps = append(timestamps, candidate.Timestamp)
 		}
 		result.SelectMS += time.Since(selectStart).Milliseconds()
 		limits := kept.limits
+		limits.FFmpegThreads = p.decoderThreads(cfg.Media.FFmpegThreads)
 		limits.MaxTotalImageBytes = remainingBytes * int64(frames) / int64(remainingFrames)
 		if limits.MaxTotalImageBytes <= 0 {
-			cleanupProbed(p, probed)
 			return newError(CodeOutputTooLarge, "video output budget is exhausted")
 		}
-		exportStart := time.Now()
-		exportErr := exportJobWithTimestamps(stageCtx, limits, kept.workspace.path("video.bin"), timestamps, kept.workspace.dir, kept.Metadata.RotationDegrees, kept)
-		result.ExportMS += time.Since(exportStart).Milliseconds()
-		if exportErr != nil {
-			cleanupProbed(p, probed)
-			return exportErr
+		// A downgraded result might leave quality on the table for a
+		// later video with a larger allowance. Only reuse original exports.
+		for j, previous := range result.workspaces[:i] {
+			if previous.fullQuality && result.Videos[j].ImageBytes <= limits.MaxTotalImageBytes &&
+				kept.sameInlineVideo(previous) && slices.Equal(kept.selected, previous.selected) {
+				kept.Frames = previous.Frames
+				break
+			}
+		}
+		shared := len(kept.Frames) > 0
+		if !shared {
+			exportStart := time.Now()
+			exportErr := exportJobWithTimestamps(stageCtx, limits, timestamps, kept, &frameBuffer)
+			result.ExportMS += time.Since(exportStart).Milliseconds()
+			if exportErr != nil {
+				return exportErr
+			}
+		}
+		// Only JPEGs are needed from here. Drop this source before the
+		// next export, leaving the full disk reservation in place.
+		if kept.workspace.remove("video.bin") == nil {
+			result.retainedBytes -= kept.DecodedBytes
+			p.queue.tempStorageBytes.Add(-kept.DecodedBytes)
 		}
 		for _, frame := range kept.Frames {
 			remainingBytes -= frame.Bytes
@@ -640,11 +646,16 @@ func (p *Processor) processVideos(stageCtx context.Context, cfg EngineConfig, la
 		}
 		remainingFrames -= frames
 		result.ExtractedFrames += len(kept.Frames)
-		result.workspaces = append(result.workspaces, kept)
+		// Logical output budgets count every occurrence. Only the first
+		// writer owns the physical JPEG files until the atomic rewrite.
+		if !shared {
+			result.retainedBytes += result.Videos[i].ImageBytes
+			p.queue.tempStorageBytes.Add(result.Videos[i].ImageBytes)
+		}
 		result.Videos[i].Frames = len(kept.Frames)
 		result.Videos[i].SamplerVersion = kept.samplerVersion
 	}
-	if fallbackCount == len(probed) {
+	if fallbackCount == len(result.workspaces) {
 		result.SamplerVersion = "uniform-v1"
 	} else if fallbackCount > 0 {
 		result.SamplerVersion = "adaptive-v1+uniform-v1"
@@ -655,68 +666,26 @@ func (p *Processor) processVideos(stageCtx context.Context, cfg EngineConfig, la
 
 // rewriteStage adapts the exported frames into FrameSets and splices them into
 // the request.
-func (p *Processor) rewriteStage(stageCtx context.Context, cfg EngineConfig, layout *RequestLayout, body []byte, result *ProcessResult) (*RewriteResult, error) {
+func (p *Processor) rewriteStage(stageCtx context.Context, cfg EngineConfig, layout *RequestLayout, body *io.SectionReader, result *ProcessResult) (*RewriteResult, error) {
 	sets := make([]FrameSet, 0, len(result.workspaces))
 	for _, ws := range result.workspaces {
-		set := FrameSet{VideoIndex: ws.VideoIndex}
-		for _, frame := range ws.Frames {
-			data, err := readFrameJPEG(frame.Path)
-			if err != nil {
-				return nil, err
-			}
-			set.Frames = append(set.Frames, Frame{
+		set := FrameSet{VideoIndex: ws.VideoIndex, Frames: make([]Frame, len(ws.Frames))}
+		for i := range ws.Frames {
+			frame := &ws.Frames[i]
+			set.Frames[i] = Frame{
 				Timestamp: time.Duration(frame.TimestampSeconds * float64(time.Second)),
-				JPEG:      data,
-			})
+				exported:  frame,
+			}
 		}
 		sets = append(sets, set)
 	}
 
-	return Rewrite(stageCtx, RewriteInput{
-		Body:              body,
+	return rewriteFromReader(stageCtx, body, RewriteInput{
 		Layout:            layout,
 		Frames:            sets,
 		IncludeTimestamps: cfg.IncludeTimestamps,
 		Limits:            cfg.Rewrite,
 	})
-}
-
-// trackWorkspace adds or removes one retained workspace from the temp storage
-// gauge. add=false happens when a workspace leaves the live set — because its
-// request succeeded, failed or was cleaned up.
-func (p *Processor) trackWorkspace(ws *workspace, add bool) {
-	if ws == nil {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.liveWorkspaces == nil {
-		return // tests construct Processors without the map
-	}
-	if add {
-		p.liveWorkspaces[ws] = struct{}{}
-	} else {
-		delete(p.liveWorkspaces, ws)
-	}
-	p.queue.SetTempStorageBytes(p.tempStorageBytesLocked())
-}
-
-// tempStorageBytesLocked is tempStorageBytes without re-taking p.mu.
-func (p *Processor) tempStorageBytesLocked() int64 {
-	var total int64
-	for ws := range p.liveWorkspaces {
-		total += ws.bytesOnDisk()
-	}
-	return total
-}
-
-// cleanupProbed removes every retained workspace. It runs on the failure paths
-// of processVideos so a partially processed request never leaks media.
-func cleanupProbed(p *Processor, probed []probedVideo) {
-	for _, v := range probed {
-		p.trackWorkspace(v.result.workspace, false)
-		_ = v.result.Cleanup()
-	}
 }
 
 // requestIDOf reports the request id for admission metadata, or an empty
@@ -728,32 +697,45 @@ func requestIDOf(c *gin.Context) string {
 	return c.GetString(common.RequestIdKey)
 }
 
-// extractVideoPayload materializes one admitted video at a time.
-func extractVideoPayload(body []byte, part VideoPart) string {
-	raw := body[part.offset : part.offset+part.length]
-	if part.payloadPath != "" {
-		value := gjson.GetBytes(raw, part.payloadPath)
-		if value.Type != gjson.String || value.Str == "" {
-			return ""
-		}
-		return value.Str
-	}
-	if value := gjson.GetBytes(raw, "video_url.url"); value.Type == gjson.String {
-		return value.String()
-	}
-	// A bare-string spelling: {"type":"video_url","video_url":"data:..."}.
-	if obj := gjson.GetBytes(raw, "video_url"); obj.Type == gjson.String {
-		return obj.String()
-	}
-	return ""
+type admittedBody struct {
+	*io.SectionReader
+	memory []byte
 }
 
-// ctxErrOr reports the context's error, or nil when ctx is nil.
-func ctxErrOr(ctx context.Context) error {
-	if ctx == nil {
-		return nil
+// videoFromPart borrows unescaped memory and streams spooled or escaped
+// inline data. Only a remote URL needs to be materialized as a string.
+func videoFromPart(body admittedBody, part VideoPart, remoteEnabled bool) (VideoInput, error) {
+	start := int64(part.payloadOffset)
+	end := start + part.URLBytes + 2
+	if part.URLBytes <= 0 || start <= int64(part.offset) || end > int64(part.offset+part.length) || end > body.Size() {
+		return VideoInput{}, newError(CodeInvalidDataURL, fmt.Sprintf("video %d has no readable payload", part.Index))
 	}
-	return ctx.Err()
+	video := VideoInput{Index: part.Index, inlineMIME: part.inlineMIME}
+	if part.inlineMIME != "" || part.dataURL {
+		if body.memory != nil {
+			payload := body.memory[start+1 : end-1]
+			if bytes.IndexByte(payload, '\\') < 0 {
+				video.inline = payload
+				return video, nil
+			}
+		}
+		video.stream = io.NewSectionReader(body.SectionReader, start+1, part.URLBytes)
+		return video, nil
+	}
+	if !remoteEnabled {
+		// processVideoStage records the disabled remote source without
+		// materializing a potentially very large untrusted URL.
+		return video, nil
+	}
+	// Even fully escaped JSON uses at most six raw bytes per decoded
+	// byte. Reject larger values before allocating the URL string.
+	if part.URLBytes > 6*maxRemoteVideoURLBytes {
+		return VideoInput{}, newError(CodeInvalidDataURL, "remote video URL is too long")
+	}
+	if err := common.DecodeJson(io.NewSectionReader(body, start, end-start), &video.URL); err != nil {
+		return VideoInput{}, newError(CodeInvalidDataURL, "failed to read video URL")
+	}
+	return video, nil
 }
 
 // recordFFmpeg counts actual running FFmpeg subprocesses, including downgrade
