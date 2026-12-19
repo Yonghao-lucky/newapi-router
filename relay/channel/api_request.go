@@ -490,7 +490,8 @@ func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
 
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
-	if common2.RouterBudgetFor(c) != nil {
+	timed := common2.HasNonStreamDeadline(c.Request)
+	if timed || common2.RouterBudgetFor(c) != nil {
 		client, err = service.GetRouterHttpClient(info.ChannelSetting.Proxy, info.ChannelSetting)
 	}
 	if err != nil {
@@ -503,7 +504,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	relayClient := *client
 	relayClient.CheckRedirect = keepUpstreamRedirectResponse
 	budget := common2.RouterBudget(c.Request.Context())
-	if budget != nil {
+	if timed || budget != nil {
 		req = req.WithContext(c.Request.Context())
 		relayClient.Timeout = 0
 	}

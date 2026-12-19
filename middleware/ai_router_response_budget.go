@@ -121,7 +121,15 @@ func AIRouterResponseBudget() gin.HandlerFunc {
 		c.Set("ai_router_require_thinking_disabled", inspection.Demand.RequireThinkingDisabled)
 		c.Set("ai_router_require_reasoning_none", inspection.Demand.RequireReasoningNone)
 		c.Set("ai_router_has_unknown_input", len(inspection.Demand.UnknownContentTypes) > 0)
-		ctx, budget := common.NewRouterResponseBudget(c.Request.Context(), time.Duration(settings.IdleTimeoutSeconds)*time.Second)
+		seconds := settings.IdleTimeoutSeconds
+		if common.NonStreamTimeout > 0 {
+			if !inspection.Stream {
+				seconds = min(common.NonStreamTimeout, 86400)
+			} else if constant.StreamingTimeout > 0 {
+				seconds = constant.StreamingTimeout
+			}
+		}
+		ctx, budget := common.NewRouterResponseBudget(c.Request.Context(), time.Duration(seconds)*time.Second)
 		c.Request = c.Request.WithContext(ctx)
 		defer budget.Close()
 		c.Next()

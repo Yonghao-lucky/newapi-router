@@ -12,6 +12,7 @@ import (
 // detectorState accumulates modality evidence for a single request. It is
 // created per call and never shared between requests.
 type detectorState struct {
+	stream              bool
 	model               string
 	modality            Modality
 	hasTools            bool
@@ -51,6 +52,7 @@ func (state *detectorState) stop() bool {
 // is used before video admission; it validates model ambiguity and trailing JSON
 // while sharing the router's content vocabulary and traversal.
 type ChatInspection struct {
+	Stream          bool
 	Demand          RouteDemand
 	VideoCount      int
 	ExistingImages  int
@@ -97,7 +99,7 @@ func inspectChatRequest(ctx context.Context, body io.Reader, validate bool) (Cha
 		return ChatInspection{Demand: state.routeDemand(), ModelNames: state.modelNames}, err
 	}
 	demand := state.routeDemand()
-	result := ChatInspection{Demand: demand, VideoCount: state.videoCount, ExistingImages: state.imageCount, ModelNames: state.modelNames}
+	result := ChatInspection{Stream: state.stream, Demand: demand, VideoCount: state.videoCount, ExistingImages: state.imageCount, ModelNames: state.modelNames}
 	if state.validation != nil {
 		result.ValidationError = state.validation.first
 		if result.ValidationError == nil && state.thinkingDisabled {
@@ -155,6 +157,12 @@ func scanChatRequest(decoder *common.JSONTokenDecoder, state *detectorState) err
 			seen[key] = true
 		}
 		switch key {
+		case "stream":
+			value, err := readChatScalar(decoder)
+			if err != nil {
+				return err
+			}
+			state.stream, _ = value.(bool)
 		case "reasoning_effort":
 			value, err := readChatScalar(decoder)
 			if err != nil {

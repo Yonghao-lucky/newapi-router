@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -159,6 +160,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = types.NewError(err, types.ErrorCodeGenRelayInfoFailed)
 		return
 	}
+	if relayFormat != types.RelayFormatOpenAIRealtime && common.RouterBudgetFor(c) == nil {
+		if timed, cancel := common.WithNonStreamDeadline(c.Request, relayInfo.IsStream); cancel != nil {
+			c.Request = timed
+			defer cancel()
+		}
+	}
 
 	if budget := common.RouterBudgetFor(c); budget != nil {
 		if newAPIError = budget.APIError(); newAPIError != nil {
@@ -230,6 +237,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			return
 		}
 
+		if errors.Is(context.Cause(c.Request.Context()), common.ErrNonStreamTimeout) {
+			newAPIError = types.NewErrorWithStatusCode(common.ErrNonStreamTimeout, types.ErrorCodeDoRequestFailed, http.StatusGatewayTimeout, types.ErrOptionWithSkipRetry())
+			relayInfo.LastError = newAPIError
+			break
+		}
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 
